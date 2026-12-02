@@ -837,8 +837,11 @@ private extension ViewController {
             appendLog(kind: "session.ready", detail: "Manager ready")
         case .started:
             print("PeerConnectivityDemo started networking")
+            // Peers are only reachable while the app is in front, so keep the screen awake.
+            UIApplication.shared.isIdleTimerDisabled = true
             appendLog(kind: "session.started", detail: mode.rawValue)
         case .ended:
+            UIApplication.shared.isIdleTimerDisabled = false
             appendLog(kind: "session.ended", detail: "Manager stopped")
         case .devicesChanged(let peer, let peers):
             print("PeerConnectivityDemo devices changed: \(peer.displayName) \(peer.status) connected: \(peers.map { $0.displayName })")
@@ -853,8 +856,10 @@ private extension ViewController {
             checkedItems.insert(.peerDiscovered)
             appendLog(kind: "peer.found.metadata", detail: "\(peer.displayName): \(discoveryInfo ?? [:])", peers: [peer])
         case .lostPeer(let peer):
+            print("PeerConnectivityDemo lost peer: \(peer.displayName)")
             appendLog(kind: "peer.lost", detail: peer.displayName, peers: [peer])
         case .nearbyPeersChanged(let peers):
+            print("PeerConnectivityDemo nearby peers: \(peers.map { $0.displayName })")
             if selectedConnectionBehavior == .automatic {
                 discoveredPeers = peers
             }
@@ -865,6 +870,7 @@ private extension ViewController {
         case .receivedEvent(let peer, let eventInfo):
             appendLog(kind: "legacy.event.received", detail: "Keys: \(eventInfo.keys.sorted().joined(separator: ", "))", peers: [peer], direction: .inbound)
         case .receivedMessage(let peer, let messageType, let data):
+            print("PeerConnectivityDemo received message: \(messageType) from \(peer.displayName)")
             appendLog(kind: "message.envelope.received", detail: "\(messageType), \(data.count) bytes", peers: [peer], direction: .inbound)
         case .receivedStream(let peer, _, let name):
             appendLog(kind: "stream.received", detail: name, peers: [peer], direction: .inbound)
