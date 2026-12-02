@@ -63,7 +63,8 @@ extension PeerConnectionManager {
      - parameter serviceType: The channel on which peers connect.
      - parameter links: The radios to use; `.all` for Wi-Fi and Bluetooth together.
      - parameter connectionType: The default connection behavior.
-     - parameter displayName: The local user's display name to other peers.
+     - parameter displayName: The local user's display name to other peers. Defaults to
+       `defaultDisplayName`, which is read without a network lookup.
      - parameter securityConfiguration: Certificate and encryption policy.
      - parameter discoveryInfo: Public, unauthenticated metadata for nearby browsers. Network
        framework rules apply, and over Bluetooth the encoded identity must fit in 512 bytes.
@@ -75,13 +76,7 @@ extension PeerConnectionManager {
     public convenience init(serviceType: ServiceType,
         links: PeerConnectionLinks,
         connectionType: PeerConnectionType = .automatic,
-        displayName: String = {
-            #if os(macOS)
-            return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-            #else
-            return ProcessInfo.processInfo.hostName
-            #endif
-        }(),
+        displayName: String = PeerConnectionManager.defaultDisplayName,
         securityConfiguration: PeerSecurityConfiguration = .default,
         discoveryInfo: PeerDiscoveryInfo? = nil,
         invitationPolicy: PeerInvitationPolicy = .acceptAll,

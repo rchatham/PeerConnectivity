@@ -89,6 +89,14 @@ final class PeerConnectionBackendTests : XCTestCase {
         XCTAssertFalse(manager.isUsingNetworkFrameworkTransport)
     }
 
+    internal func testDefaultDisplayNameIsAValidNameReadWithoutAWait() {
+        let started = Date()
+        let name = PeerConnectionManager.defaultDisplayName
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5, "read locally, never from DNS")
+        XCTAssertFalse(name.isEmpty)
+        XCTAssertTrue(Peer.isValidDisplayName(Peer.sanitizedDisplayName(name)))
+    }
+
     internal func testExplicitMultipeerBackendUsesMultipeerFactory() {
         let manager = PeerConnectionManager(serviceType: "backend-mc",
             displayName: "Local",
