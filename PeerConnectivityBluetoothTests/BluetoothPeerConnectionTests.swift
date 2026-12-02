@@ -172,19 +172,71 @@ final class BluetoothPeerConnectionTests : XCTestCase {
         XCTAssertEqual(received.frames, [frame])
     }
 
+    // MARK: - Liveness
+
+    func testQuietLinksStayOpenOnKeepalivesInEveryMode() {
+        let liveness = BluetoothPeerConnection.Liveness(keepaliveInterval: 0.2, timeout: 0.8)
+        for security in [PeerConnectionNetworkSecurity.unauthenticated, .preSharedKey(Data("group key".utf8))] {
+            let (first, second) = makeConnectionPair(bufferSize: 64, security: security, liveness: liveness)
+            let closes = CloseCounter()
+            let received = FrameRecorder(expecting: 1, description: "a frame after the quiet spell")
+            first.start(onFrame: { _ in }, onClose: closes.record)
+            second.start(onFrame: received.record, onClose: closes.record)
+
+            // Three timeouts with nothing to send but keepalives.
+            Thread.sleep(forTimeInterval: 2.5)
+            XCTAssertEqual(closes.count, 0, "\(security)")
+            let frame = PeerNetworkFrame(kind: .data, payload: Data("still here".utf8))
+            first.sendFrame(frame) { XCTAssertNil($0) }
+            wait(for: [received.expectation], timeout: 5)
+            XCTAssertEqual(received.frames, [frame])
+        }
+    }
+
+    func testSilentPeerIsDroppedAfterTheTimeoutHavingBeenProbed() {
+        // Like a suspended app: its system keeps the link open, but nothing comes back.
+        let remote = RawRemote(liveness: BluetoothPeerConnection.Liveness(keepaliveInterval: 0.2, timeout: 0.6))
+        let closed = expectation(description: "silent peer dropped")
+        let started = ProcessInfo.processInfo.systemUptime
+        var closedAfter : TimeInterval = 0
+        remote.connection.start(onFrame: { _ in }, onClose: {
+            closedAfter = ProcessInfo.processInfo.systemUptime - started
+            closed.fulfill()
+        })
+
+        wait(for: [closed], timeout: 5)
+        XCTAssertGreaterThanOrEqual(closedAfter, 0.6)
+        let sent = remote.read(timeout: 1)
+        XCTAssertFalse(sent.isEmpty, "keepalives went out before giving up")
+        XCTAssertTrue(sent.allSatisfy { $0 == 0 }, "plaintext keepalives are empty messages")
+    }
+
+    func testQuietSideAnswersAKeepaliveBeforeItsOwnTimerWould() {
+        // Its own timer would first send at 2 s. A keepalive arriving at 1.2 s is answered at
+        // once, so a peer whose timer runs late (App Nap) is still heard from.
+        let remote = RawRemote(liveness: BluetoothPeerConnection.Liveness(keepaliveInterval: 2, timeout: 10))
+        remote.connection.start(onFrame: { _ in XCTFail("a keepalive delivers no frame") }, onClose: {})
+        Thread.sleep(forTimeInterval: 1.2)
+
+        remote.writeRaw(Data([0, 0]))
+        XCTAssertEqual(remote.read(timeout: 0.5), Data([0, 0]))
+        remote.connection.cancel()
+    }
+
     // MARK: - Helpers
 
     /// Two connections whose streams are joined by bound pairs of the given buffer size.
     /// The first opened the link, so it starts any handshake.
     private func makeConnectionPair(bufferSize: Int,
         security: PeerConnectionNetworkSecurity = .unauthenticated,
-        secondSecurity: PeerConnectionNetworkSecurity? = nil) -> (BluetoothPeerConnection, BluetoothPeerConnection) {
+        secondSecurity: PeerConnectionNetworkSecurity? = nil,
+        liveness: BluetoothPeerConnection.Liveness = .default) -> (BluetoothPeerConnection, BluetoothPeerConnection) {
         let (firstIn, secondOut) = makeBoundStreams(bufferSize: bufferSize)
         let (secondIn, firstOut) = makeBoundStreams(bufferSize: bufferSize)
         return (BluetoothPeerConnection(inputStream: firstIn, outputStream: firstOut,
-                    direction: .outbound, security: security),
+                    direction: .outbound, security: security, liveness: liveness),
                 BluetoothPeerConnection(inputStream: secondIn, outputStream: secondOut,
-                    direction: .inbound, security: secondSecurity ?? security))
+                    direction: .inbound, security: secondSecurity ?? security, liveness: liveness))
     }
 
     /// Sends frames each way before either handshake can have finished, then checks every
@@ -235,22 +287,45 @@ final class BluetoothPeerConnectionTests : XCTestCase {
 private final class RawRemote {
     let connection : BluetoothPeerConnection
     private let remoteOutput : OutputStream
-    /// Unread, but kept alive: a bound pair signals its other end, and a freed end crashes
+    /// Kept alive even when unread: a bound pair signals its other end, and a freed end crashes
     /// inside Core Foundation.
     private let remoteInput : InputStream
 
-    init() {
+    init(liveness: BluetoothPeerConnection.Liveness = .default) {
         let (connectionIn, remoteOut) = makeBoundStreams(bufferSize: 4096)
         let (remoteIn, connectionOut) = makeBoundStreams(bufferSize: 4096)
-        connection = BluetoothPeerConnection(inputStream: connectionIn, outputStream: connectionOut, direction: .inbound)
+        connection = BluetoothPeerConnection(inputStream: connectionIn, outputStream: connectionOut,
+            direction: .inbound, liveness: liveness)
         remoteOutput = remoteOut
         remoteInput = remoteIn
         remoteOutput.open()
     }
 
-    /// Writes synchronously; the bound buffer is large enough that every test write fits.
+    /// Sends `bytes` as one plaintext message, the framing every Bluetooth link uses.
     func write<Bytes: DataProtocol>(_ bytes: Bytes) {
         let data = Data(bytes)
+        writeRaw(Data([UInt8(data.count >> 8), UInt8(data.count & 0xFF)]) + data)
+    }
+
+    /// Bytes the connection has sent, returned as soon as any arrive or after `timeout`.
+    func read(timeout: TimeInterval) -> Data {
+        if remoteInput.streamStatus == .notOpen { remoteInput.open() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !remoteInput.hasBytesAvailable && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while remoteInput.hasBytesAvailable {
+            let count = remoteInput.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            bytes.append(contentsOf: buffer[0..<count])
+        }
+        return bytes
+    }
+
+    /// Writes synchronously; the bound buffer is large enough that every test write fits.
+    func writeRaw(_ data: Data) {
         let written = data.withUnsafeBytes {
             remoteOutput.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: data.count)
         }
@@ -259,6 +334,23 @@ private final class RawRemote {
 
     func close() {
         remoteOutput.close()
+    }
+}
+
+/// Counts `onClose` calls made on the stream thread.
+private final class CloseCounter {
+    private let lock = NSLock()
+    private var storedCount = 0
+
+    var count : Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedCount
+    }
+
+    func record() {
+        lock.lock()
+        storedCount += 1
+        lock.unlock()
     }
 }
 

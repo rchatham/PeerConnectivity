@@ -13,14 +13,26 @@ import PeerConnectivity
 /// A framed peer connection over an ordered stream pair, such as the streams of a `CBL2CAPChannel`.
 ///
 /// It plays the part `NetworkPeerConnection` plays over TCP: frames go through the shared codec,
-/// a `BluetoothSecureChannel` stands in for TLS, and with no TCP keepalive underneath, the stream
-/// ending is the signal that the peer has gone.
+/// and a `BluetoothSecureChannel` stands in for TLS. With no TCP keepalive underneath, it checks
+/// the peer is alive itself: the system keeps a Bluetooth link open for minutes after the peer's
+/// app is suspended or killed, so the stream ending is not enough.
 @available(iOS 13.0, macOS 10.15, *)
 internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending {
 
     internal typealias FrameHandler = (PeerNetworkFrame) -> Void
     internal typealias CloseHandler = () -> Void
     internal typealias ProcessedHandler = (Error?) -> Void
+
+    /// How a quiet link shows it is alive. The defaults detect a dead peer in 30 to 35 seconds,
+    /// in line with TCP keepalive on the Network backend.
+    internal struct Liveness {
+        /// After this long without sending, the connection sends an empty keepalive message.
+        internal var keepaliveInterval : TimeInterval
+        /// After this long without receiving anything, the peer is treated as gone.
+        internal var timeout : TimeInterval
+
+        internal static let `default` = Liveness(keepaliveInterval: 10, timeout: 30)
+    }
 
     fileprivate struct PendingWrite {
         let bytes : Data
@@ -51,6 +63,12 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
     fileprivate let streamEvents = StreamEventProxy()
     fileprivate let peerCertificateChainLock = NSLock()
     fileprivate var storedPeerCertificateChain : [SecCertificate]?
+    fileprivate let liveness : Liveness
+    fileprivate var livenessTimer : Timer?
+    /// System uptimes of the last bytes written, the last bytes read, and the last liveness check.
+    fileprivate var lastSent : TimeInterval = 0
+    fileprivate var lastReceived : TimeInterval = 0
+    fileprivate var lastCheck : TimeInterval = 0
 
     /// The peer's certificate, once the channel has verified it. The coordinator reads this from
     /// its own queue when the peer's identity frame arrives, which is always after verification.
@@ -65,21 +83,25 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
         outputStream: OutputStream,
         direction: NetworkPeerConnectionDirection,
         security: PeerConnectionNetworkSecurity = .unauthenticated,
-        owner: AnyObject? = nil) {
+        owner: AnyObject? = nil,
+        liveness: Liveness = .default) {
         self.init(inputStream: inputStream,
             outputStream: outputStream,
             channel: BluetoothSecureChannel(security: security, direction: direction),
-            owner: owner)
+            owner: owner,
+            liveness: liveness)
     }
 
     internal init(inputStream: InputStream,
         outputStream: OutputStream,
         channel: BluetoothSecureChannel,
-        owner: AnyObject? = nil) {
+        owner: AnyObject? = nil,
+        liveness: Liveness = .default) {
         self.inputStream = inputStream
         self.outputStream = outputStream
         self.channel = channel
         self.owner = owner
+        self.liveness = liveness
         super.init()
         streamEvents.connection = self
     }
@@ -94,7 +116,8 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
 
     /// Opens both streams and starts the channel handshake. Handlers run on the Bluetooth stream
     /// thread. `onClose` runs once, whether the remote side closed, a stream failed, the peer failed
-    /// authentication, the incoming bytes were not valid frames, or `cancel()` ran.
+    /// authentication, the incoming bytes were not valid frames, the peer fell silent for
+    /// `liveness.timeout`, or `cancel()` ran.
     internal func start(onFrame: @escaping FrameHandler, onClose: @escaping CloseHandler) {
         streams.perform { [self] in
             guard !isClosed else {
@@ -109,6 +132,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
             outputStream.schedule(in: streams.runLoop, forMode: .default)
             inputStream.open()
             outputStream.open()
+            startLivenessChecks()
             do {
                 enqueueWrite(try channel.start(), onProcessed: nil)
             } catch {
@@ -170,6 +194,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
                 if written < 0 { close() }
                 return
             }
+            lastSent = ProcessInfo.processInfo.systemUptime
             pendingWrites[0].offset += written
             if pendingWrites[0].offset == write.bytes.count {
                 pendingWrites.removeFirst().onProcessed?(nil)
@@ -178,12 +203,15 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
     }
 
     fileprivate func readAvailableBytes() {
+        var receivedBytes = false
         while !isClosed && inputStream.hasBytesAvailable {
             let count = inputStream.read(&readBuffer, maxLength: readBuffer.count)
             guard count > 0 else {
                 if count < 0 { close() }
-                return
+                break
             }
+            receivedBytes = true
+            lastReceived = ProcessInfo.processInfo.systemUptime
             let output : BluetoothSecureChannel.Output
             do {
                 output = try channel.receive(Data(readBuffer[0..<count]))
@@ -197,6 +225,50 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
                 releaseFramesAwaitingChannel()
             }
             deliver(output.plaintext)
+        }
+        // Answer at once when this side has been quiet, instead of waiting for the timer, which
+        // macOS App Nap can delay in a hidden app. Waiting half an interval since the last send
+        // stops two peers from answering each other's keepalives forever.
+        if receivedBytes && ProcessInfo.processInfo.systemUptime - lastSent >= liveness.keepaliveInterval / 2 {
+            sendKeepalive()
+        }
+    }
+
+    // MARK: - Liveness
+
+    fileprivate func startLivenessChecks() {
+        let now = ProcessInfo.processInfo.systemUptime
+        (lastSent, lastReceived, lastCheck) = (now, now, now)
+        let interval = liveness.keepaliveInterval / 2
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.checkLiveness() }
+        timer.tolerance = interval / 10
+        streams.runLoop.add(timer, forMode: .default)
+        livenessTimer = timer
+    }
+
+    /// Runs every half keepalive interval: closes the link if the peer has been silent too long,
+    /// and sends a keepalive if this side has.
+    fileprivate func checkLiveness() {
+        guard !isClosed else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // A check that runs late (App Nap) may not have probed in time for the peer to answer,
+        // so it probes now and leaves the verdict to the next check.
+        let ranLate = now - lastCheck > liveness.keepaliveInterval
+        lastCheck = now
+        if !ranLate && now - lastReceived >= liveness.timeout {
+            close()
+        } else if ranLate || now - lastSent >= liveness.keepaliveInterval {
+            sendKeepalive()
+        }
+    }
+
+    /// Skipped while frames are still being written: those bytes already show the peer we are here.
+    fileprivate func sendKeepalive() {
+        guard !isClosed, channel.isOpen, pendingWrites.isEmpty else { return }
+        do {
+            enqueueWrite(try channel.keepalive(), onProcessed: nil)
+        } catch {
+            close()
         }
     }
 
@@ -228,6 +300,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
         guard !isClosed else { return }
         isClosed = true
         tearDownStreams()
+        livenessTimer = nil
 
         let unfinished = pendingWrites.compactMap { $0.onProcessed } + framesAwaitingChannel.map { $0.onProcessed }
         let onClose = closeHandler
@@ -249,7 +322,10 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
         let output = outputStream
         let retained : (AnyObject?, StreamEventProxy) = (owner, streamEvents)
         let runLoop : RunLoop = streams.runLoop
+        let timer = livenessTimer
         let tearDown = {
+            // A timer must be invalidated on the thread whose run loop it was added to.
+            timer?.invalidate()
             withExtendedLifetime(retained) {
                 for stream in [input, output] as [Stream] {
                     stream.remove(from: runLoop, forMode: .default)

@@ -14,10 +14,13 @@ import PeerConnectivity
 /// Gives a Bluetooth byte stream the protection an app chose with `PeerConnectionNetworkSecurity`,
 /// so an app can swap backends without changing its security settings.
 ///
-/// - `.unauthenticated`: bytes pass through unchanged, like plaintext TCP on the Network backend.
+/// - `.unauthenticated`: messages are not encrypted, like plaintext TCP on the Network backend.
 /// - `.preSharedKey`: `Noise_NNpsk0`, where both sides prove the key and gain forward secrecy.
 /// - `.certificate`: `Noise_NN`, then each side sends its certificate and a signature over the
 ///   handshake, as TLS 1.3 CertificateVerify does. Trust stays with the app's certificate policy.
+///
+/// In every mode the link carries messages with a 2-byte length prefix, so an empty message can
+/// serve as a keepalive, as in WireGuard; it delivers nothing.
 ///
 /// Nothing the app sends or receives passes through until the peer is authenticated. The channel
 /// does no I/O: it turns received bytes into bytes to send and plaintext to deliver.
@@ -134,9 +137,6 @@ internal final class BluetoothSecureChannel {
     }
 
     internal func receive(_ bytes: Data) throws -> Output {
-        if case .plaintext = state {
-            return Output(bytesToSend: Data(), plaintext: bytes)
-        }
         var output = Output()
         incoming.append(bytes)
         do {
@@ -154,23 +154,33 @@ internal final class BluetoothSecureChannel {
         }
     }
 
-    /// Splits plaintext into Noise transport messages. Only valid once the channel is open.
+    /// Splits plaintext into messages, encrypted unless the mode is plaintext. Only valid once the
+    /// channel is open. Never produces an empty message, which would read as a keepalive.
     internal func seal(_ plaintext: Data) throws -> Data {
         switch state {
         case .plaintext:
-            return plaintext
+            return try BluetoothSecureChannel.messages(of: plaintext, chunkLength: BluetoothNoise.maxMessageLength) { $0 }
         case .open(var transport):
-            var sealed = Data()
-            var offset = plaintext.startIndex
-            while offset < plaintext.endIndex {
-                let end = plaintext.index(offset, offsetBy: BluetoothSecureChannel.maxPlaintextPerMessage,
-                    limitedBy: plaintext.endIndex) ?? plaintext.endIndex
-                let message = try transport.send.encrypt(associatedData: Data(), plaintext: Data(plaintext[offset..<end]))
-                sealed.append(try BluetoothSecureChannel.lengthPrefixed(message))
-                offset = end
+            let sealed = try BluetoothSecureChannel.messages(of: plaintext,
+                chunkLength: BluetoothSecureChannel.maxPlaintextPerMessage) {
+                try transport.send.encrypt(associatedData: Data(), plaintext: $0)
             }
             state = .open(transport)
             return sealed
+        default:
+            throw ChannelError.notOpen
+        }
+    }
+
+    /// An empty message: proof to the peer that this side is still running. Only valid once open.
+    internal func keepalive() throws -> Data {
+        switch state {
+        case .plaintext:
+            return try BluetoothSecureChannel.lengthPrefixed(Data())
+        case .open(var transport):
+            let message = try transport.send.encrypt(associatedData: Data(), plaintext: Data())
+            state = .open(transport)
+            return try BluetoothSecureChannel.lengthPrefixed(message)
         default:
             throw ChannelError.notOpen
         }
@@ -207,14 +217,15 @@ internal final class BluetoothSecureChannel {
             state = .open(transport)
 
         case .open(var transport):
-            let plaintext = try transport.receive.decrypt(associatedData: Data(), ciphertext: message)
-            // `seal` never sends an empty message; accepting them would let a peer buy one AEAD
-            // operation per 18 bytes without ever moving data.
-            guard !plaintext.isEmpty else { throw ChannelError.unexpectedPayload }
-            output.plaintext.append(plaintext)
+            // An empty message is a keepalive and adds nothing. It costs the same authentication
+            // check as the smallest data message, so it gives a peer no cheaper way to load us.
+            output.plaintext.append(try transport.receive.decrypt(associatedData: Data(), ciphertext: message))
             state = .open(transport)
 
-        case .plaintext, .failed:
+        case .plaintext:
+            output.plaintext.append(message)
+
+        case .failed:
             throw ChannelError.notOpen
         }
     }
@@ -228,6 +239,18 @@ internal final class BluetoothSecureChannel {
         guard incoming.endIndex >= end else { return nil }
         incomingOffset += BluetoothSecureChannel.lengthPrefixLength + length
         return Data(incoming[(start + BluetoothSecureChannel.lengthPrefixLength)..<end])
+    }
+
+    /// Each chunk of at most `chunkLength` bytes, transformed by `seal`, then length-prefixed.
+    fileprivate static func messages(of plaintext: Data, chunkLength: Int, seal: (Data) throws -> Data) throws -> Data {
+        var messages = Data()
+        var offset = plaintext.startIndex
+        while offset < plaintext.endIndex {
+            let end = plaintext.index(offset, offsetBy: chunkLength, limitedBy: plaintext.endIndex) ?? plaintext.endIndex
+            messages.append(try lengthPrefixed(try seal(Data(plaintext[offset..<end]))))
+            offset = end
+        }
+        return messages
     }
 
     fileprivate static func lengthPrefixed(_ message: Data) throws -> Data {

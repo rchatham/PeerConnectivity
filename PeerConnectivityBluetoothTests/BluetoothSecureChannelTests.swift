@@ -112,16 +112,43 @@ final class BluetoothSecureChannelTests : XCTestCase {
         XCTAssertNotEqual(derived, BluetoothSecureChannel.noisePreSharedKey(for: Data(repeating: 8, count: 32)))
     }
 
-    func testPlaintextModePassesBytesThroughUnchanged() throws {
-        let channel = BluetoothSecureChannel(mode: .plaintext, direction: .outbound)
+    func testPlaintextModeFramesBytesWithoutEncryptingThem() throws {
+        let sender = BluetoothSecureChannel(mode: .plaintext, direction: .outbound)
+        let receiver = BluetoothSecureChannel(mode: .plaintext, direction: .inbound)
         let bytes = Data("plain".utf8)
-        XCTAssertTrue(channel.isOpen)
-        XCTAssertEqual(try channel.start(), Data())
-        XCTAssertEqual(try channel.seal(bytes), bytes)
-        XCTAssertEqual(try channel.receive(bytes).plaintext, bytes)
+        XCTAssertTrue(sender.isOpen)
+        XCTAssertEqual(try sender.start(), Data())
+        let sealed = try sender.seal(bytes)
+        XCTAssertEqual(sealed, Data([0, 5]) + bytes)
+        XCTAssertTrue(try receiver.receive(sealed.prefix(3)).plaintext.isEmpty, "held until the message is whole")
+        XCTAssertEqual(try receiver.receive(sealed.dropFirst(3)).plaintext, bytes)
+
+        let large = Data((0..<200_000).map { UInt8($0 % 253) })
+        let messages = try sender.seal(large)
+        XCTAssertEqual(messages.count, large.count + 4 * 2, "four messages of at most 65535 bytes")
+        XCTAssertEqual(try receiver.receive(messages).plaintext, large)
+        XCTAssertEqual(try sender.seal(Data()), Data(), "never an empty message, which reads as a keepalive")
     }
 
-    func testTamperedTruncatedOrEmptyTransportMessagesFailTheChannel() throws {
+    func testKeepalivesAreEmptyMessagesThatDeliverNothingInEveryMode() throws {
+        let key = BluetoothSecureChannel.noisePreSharedKey(for: Data("group key".utf8))
+        let plaintext = BluetoothSecureChannel(mode: .plaintext, direction: .outbound)
+        XCTAssertEqual(try plaintext.keepalive(), Data([0, 0]))
+
+        let initiator = BluetoothSecureChannel(mode: .preSharedKey(key), direction: .outbound)
+        let responder = BluetoothSecureChannel(mode: .preSharedKey(key), direction: .inbound)
+        XCTAssertThrowsError(try initiator.keepalive(), "no keepalive before the peer is authenticated")
+        _ = try initiator.receive(try responder.receive(try initiator.start()).bytesToSend)
+
+        let keepalive = try initiator.keepalive()
+        XCTAssertEqual(Data(keepalive.prefix(2)), Data([0, UInt8(BluetoothNoise.tagLength)]), "only a tag")
+        XCTAssertEqual(keepalive.count, 2 + BluetoothNoise.tagLength)
+        let received = try responder.receive(keepalive + (try initiator.seal(Data("after".utf8))))
+        XCTAssertEqual(received.plaintext, Data("after".utf8), "the keepalive adds nothing and the channel stays open")
+        XCTAssertTrue(received.bytesToSend.isEmpty)
+    }
+
+    func testTamperedOrTruncatedTransportMessagesFailTheChannel() throws {
         let key = BluetoothSecureChannel.noisePreSharedKey(for: Data("group key".utf8))
         func openPair() throws -> (BluetoothSecureChannel, BluetoothSecureChannel) {
             let initiator = BluetoothSecureChannel(mode: .preSharedKey(key), direction: .outbound)
@@ -148,7 +175,7 @@ final class BluetoothSecureChannelTests : XCTestCase {
         let truncated = Data([0, UInt8(whole.count - 3)]) + whole.dropFirst(2).dropLast(1)
         XCTAssertThrowsError(try responder.receive(truncated), "truncated ciphertext")
 
-        // `seal` never emits an empty message, so drive a raw Noise initiator to send one.
+        // A raw Noise initiator, to check the channel speaks plain Noise transport messages.
         var raw = try BluetoothNoise.Handshake(pattern: .nnpsk0, isInitiator: true,
             prologue: BluetoothSecureChannel.prologue, preSharedKey: key)
         responder = BluetoothSecureChannel(mode: .preSharedKey(key), direction: .inbound)
@@ -157,8 +184,8 @@ final class BluetoothSecureChannelTests : XCTestCase {
         var rawSend = raw.split().send
         XCTAssertEqual(try responder.receive(lengthPrefixed(try rawSend.encrypt(associatedData: Data(),
             plaintext: payload))).plaintext, payload, "a raw Noise peer interoperates with the channel")
-        XCTAssertThrowsError(try responder.receive(lengthPrefixed(try rawSend.encrypt(associatedData: Data(),
-            plaintext: Data()))), "empty transport message")
+        XCTAssertTrue(try responder.receive(lengthPrefixed(try rawSend.encrypt(associatedData: Data(),
+            plaintext: Data()))).plaintext.isEmpty, "an empty transport message is a keepalive")
     }
 
     private func lengthPrefixed(_ message: Data) -> Data {
