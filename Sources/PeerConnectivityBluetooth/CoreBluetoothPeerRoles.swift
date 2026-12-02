@@ -153,6 +153,9 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
         /// How long a peripheral whose read timed out is ignored, so it cannot keep reclaiming a slot.
         internal var timedOutBackoff : TimeInterval = 60
         internal var maxBackoffEntries = 256
+        /// A peer back after a gap this long in its advertising may have restarted with a new
+        /// identity (every launch gets one), so its identity is read again.
+        internal var identityRefreshGap : TimeInterval = 3
     }
 
     fileprivate let serviceUUID : CBUUID
@@ -168,6 +171,8 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
     fileprivate var psms : [UUID:CBL2CAPPSM] = [:]
     fileprivate var pendingReads : Set<UUID> = []
     fileprivate var channelRequests : Set<UUID> = []
+    /// Links carrying an open L2CAP channel, until they disconnect; never cancelled by this role.
+    fileprivate var openChannels : Set<UUID> = []
     fileprivate var ignoredUntil : [UUID:Date] = [:]
 
     internal init(serviceUUID: CBUUID, handlers: BluetoothPeerScanningHandlers, limits: Limits = Limits()) {
@@ -230,6 +235,7 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
     fileprivate func finish(_ peripheral: CBPeripheral, error: Error?) {
         let identifier = peripheral.identifier
         pendingReads.remove(identifier)
+        openChannels.remove(identifier)
         if channelRequests.remove(identifier) != nil {
             handlers.channelFailed(identifier, error)
         }
@@ -250,7 +256,12 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
         peripherals[identifier] = peripheral
         pendingReads.insert(identifier)
         peripheral.delegate = self
-        central.connect(peripheral)
+        if peripheral.state == .connected {
+            // Already linked (a re-read on a link carrying a channel): read over it.
+            peripheral.discoverServices([serviceUUID])
+        } else {
+            central.connect(peripheral)
+        }
         queue.asyncAfter(deadline: .now() + limits.readTimeout) { [weak self] in
             self?.abandonIdentityRead(identifier)
         }
@@ -260,6 +271,8 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
     /// A peripheral that accepts the connection but never answers would otherwise hold a slot forever.
     fileprivate func abandonIdentityRead(_ identifier: UUID) {
         guard pendingReads.remove(identifier) != nil, let peripheral = peripherals[identifier] else { return }
+        // A link carrying a channel stays up; its identity is retried on the next advertisement.
+        guard !openChannels.contains(identifier) else { return }
         manager?.cancelPeripheralConnection(peripheral)
         if channelRequests.remove(identifier) != nil {
             handlers.channelFailed(identifier, nil)
@@ -287,6 +300,12 @@ internal final class CoreBluetoothPeerCentral : NSObject, BluetoothPeerScanning 
         return true
     }
 
+    /// Drops a link that was only needed for reading, or that failed, unless it carries a channel.
+    fileprivate func endLinkIfIdle(_ peripheral: CBPeripheral) {
+        guard !openChannels.contains(peripheral.identifier) else { return }
+        manager?.cancelPeripheralConnection(peripheral)
+    }
+
     fileprivate func forget(_ identifier: UUID) {
         peripherals.removeValue(forKey: identifier)
         lastSeen.removeValue(forKey: identifier)
@@ -310,6 +329,7 @@ extension CoreBluetoothPeerCentral : CBCentralManagerDelegate {
         lastSeen.removeAll()
         pendingReads.removeAll()
         channelRequests.removeAll()
+        openChannels.removeAll()
         ignoredUntil.removeAll()
         if let error = PeerBluetoothError(state: central.state) {
             handlers.failed(.browsingFailed(underlying: error))
@@ -321,16 +341,25 @@ extension CoreBluetoothPeerCentral : CBCentralManagerDelegate {
         advertisementData: [String:Any],
         rssi RSSI: NSNumber) {
         let identifier = peripheral.identifier
+        let now = Date()
+        let previousSighting = lastSeen[identifier]
         if peripherals[identifier] != nil {
-            lastSeen[identifier] = Date()
+            lastSeen[identifier] = now
         }
         if let info = identities[identifier] {
-            handlers.sighted(identifier, info)
-            return
+            let wasAway = previousSighting.map { now.timeIntervalSince($0) > limits.identityRefreshGap } ?? false
+            guard wasAway else {
+                handlers.sighted(identifier, info)
+                return
+            }
+            // Back after a gap: the peer may have restarted with a new identity, and reporting the
+            // cached one would keep a stale peer alive and hide the new one.
+            identities.removeValue(forKey: identifier)
+            psms.removeValue(forKey: identifier)
         }
-        // Identity unknown and no read in flight: connect once to read it, if a slot is free.
-        guard peripherals[identifier] == nil, beginIdentityRead(peripheral, using: central) else { return }
-        lastSeen[identifier] = Date()
+        // Identity unknown and no read in flight: read it, if a slot is free.
+        guard !pendingReads.contains(identifier), beginIdentityRead(peripheral, using: central) else { return }
+        lastSeen[identifier] = now
     }
 
     internal func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -351,7 +380,7 @@ extension CoreBluetoothPeerCentral : CBPeripheralDelegate {
 
     internal func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
-            manager?.cancelPeripheralConnection(peripheral)
+            endLinkIfIdle(peripheral)
             return
         }
         peripheral.discoverCharacteristics([BluetoothPeerService.identityCharacteristicUUID,
@@ -361,7 +390,7 @@ extension CoreBluetoothPeerCentral : CBPeripheralDelegate {
     internal func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         let characteristics = service.characteristics ?? []
         guard error == nil, characteristics.count == 2 else {
-            manager?.cancelPeripheralConnection(peripheral)
+            endLinkIfIdle(peripheral)
             return
         }
         characteristics.forEach { peripheral.readValue(for: $0) }
@@ -370,20 +399,20 @@ extension CoreBluetoothPeerCentral : CBPeripheralDelegate {
     internal func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         let identifier = peripheral.identifier
         guard error == nil, let value = characteristic.value else {
-            manager?.cancelPeripheralConnection(peripheral)
+            endLinkIfIdle(peripheral)
             return
         }
         switch characteristic.uuid {
         case BluetoothPeerService.identityCharacteristicUUID:
             guard let info = BluetoothPeerService.discoveryInfo(fromIdentityPayload: value) else {
-                manager?.cancelPeripheralConnection(peripheral)
+                endLinkIfIdle(peripheral)
                 return
             }
             identities[identifier] = info
             handlers.sighted(identifier, info)
         case BluetoothPeerService.psmCharacteristicUUID:
             guard value.count == MemoryLayout<CBL2CAPPSM>.size else {
-                manager?.cancelPeripheralConnection(peripheral)
+                endLinkIfIdle(peripheral)
                 return
             }
             psms[identifier] = CBL2CAPPSM(value[value.startIndex]) | CBL2CAPPSM(value[value.startIndex + 1]) << 8
@@ -396,8 +425,16 @@ extension CoreBluetoothPeerCentral : CBPeripheralDelegate {
         if channelRequests.contains(identifier) {
             peripheral.openL2CAPChannel(psm)
         } else {
-            manager?.cancelPeripheralConnection(peripheral)
+            endLinkIfIdle(peripheral)
         }
+    }
+
+    /// The remote app removed or re-published its service: it stopped, or restarted with a new
+    /// identity and PSM. Forget both; the next advertisement reads them again.
+    internal func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard invalidatedServices.contains(where: { $0.uuid == serviceUUID }) else { return }
+        identities.removeValue(forKey: peripheral.identifier)
+        psms.removeValue(forKey: peripheral.identifier)
     }
 
     internal func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
@@ -408,6 +445,7 @@ extension CoreBluetoothPeerCentral : CBPeripheralDelegate {
             handlers.channelFailed(identifier, error)
             return
         }
+        openChannels.insert(identifier)
         handlers.channelOpened(identifier, BluetoothChannelStreams(inputStream: inputStream,
             outputStream: outputStream, owner: channel))
     }
