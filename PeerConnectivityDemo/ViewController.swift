@@ -120,6 +120,10 @@ class ViewController: UIViewController {
         view.backgroundColor = .systemBackground
         title = "Peer Demo"
         backendControl.selectedSegmentIndex = ViewController.launchBackendIndex
+        if ProcessInfo.processInfo.arguments.contains("PCAutomatic") {
+            multipeerConnectionBehavior = .automatic
+            networkConnectionBehavior = .automatic
+        }
         configureLayout()
         configureActions()
         _ = configureManager()

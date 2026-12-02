@@ -40,6 +40,7 @@ The app target declares `NSLocalNetworkUsageDescription` and `_local._tcp` in `N
 | `PCNetworkBackend` | Select Network.framework. Without a backend argument, MultipeerConnectivity remains selected. |
 | `PCBluetoothBackend` | Select Bluetooth LE. |
 | `PCBothBackends` | Select Wi-Fi and Bluetooth together. |
+| `PCAutomatic` | Select **Automatic** connection behavior instead of the backend's default. |
 | `PCAutoStart` | Start advertising and browsing after launch. Invalid TLS input still blocks Start. |
 | `PCDisplayName <name>` | Use a deterministic local display name. |
 | `PCNetworkPSKBase64 <value>` | **Debug builds only:** select **Shared Key** (and Network, if Multipeer was selected) and validate the supplied Base64 key. |
