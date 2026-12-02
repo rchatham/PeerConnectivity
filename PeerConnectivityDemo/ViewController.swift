@@ -251,7 +251,8 @@ private extension ViewController {
         pcm?.stop()
         pcm?.removeAllListeners()
 
-        let requestedDisplayName = ViewController.argumentValue(for: "PCDisplayName") ?? ProcessInfo.processInfo.hostName
+        // Not `ProcessInfo.hostName`: it resolves over DNS and, with Wi-Fi off, blocked launch until iOS killed the app.
+        let requestedDisplayName = ViewController.argumentValue(for: "PCDisplayName") ?? PeerConnectionManager.defaultDisplayName
         let displayName = Peer.sanitizedDisplayName(requestedDisplayName)
         if usesBluetooth {
             pcm = PeerConnectionManager(
