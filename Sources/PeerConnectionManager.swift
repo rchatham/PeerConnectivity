@@ -367,7 +367,27 @@ public class PeerConnectionManager {
     
     // MARK: Initializer
     /**
-     Initializer for a connection manager. Requires the requested service type. If the connectionType and displayName are not specified the connection manager defaults to .Automatic and using the localized host name where available, falling back to the process host name. The `PeerConnectivityUI` product provides an iOS convenience initializer that uses the current device name.
+     The display name used when an initializer is not given one: the computer's name on macOS,
+     and the local host name elsewhere.
+
+     It is read without a network lookup. `ProcessInfo.hostName` resolves the name over DNS, which
+     with Wi-Fi off can block an app's launch long enough for iOS to terminate it, exactly when a
+     Bluetooth app is most likely to be offline.
+     */
+    public static var defaultDisplayName : String {
+        #if os(macOS)
+        if let computerName = Host.current().localizedName, !computerName.isEmpty {
+            return computerName
+        }
+        #endif
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buffer, buffer.count) == 0 else { return "Peer" }
+        let hostName = String(cString: buffer)
+        return hostName.isEmpty ? "Peer" : hostName
+    }
+
+    /**
+     Initializer for a connection manager. Requires the requested service type. If the connectionType and displayName are not specified the connection manager defaults to .Automatic and `defaultDisplayName`. The `PeerConnectivityUI` product provides an iOS convenience initializer that uses the current device name.
      
      - parameter serviceType: The requested service type describing the channel on which peers are able to connect. Use `isValidServiceType(_:)` to validate caller-provided values before initialization.
      - parameter connectionType: Takes a PeerConnectionType case determining the default behavior of the framework.
@@ -386,13 +406,7 @@ public class PeerConnectionManager {
      */
     public convenience init(serviceType: ServiceType,
                 connectionType: PeerConnectionType = .automatic,
-                displayName: String = {
-                    #if os(macOS)
-                    return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-                    #else
-                    return ProcessInfo.processInfo.hostName
-                    #endif
-                }(),
+                displayName: String = PeerConnectionManager.defaultDisplayName,
                 securityConfiguration: PeerSecurityConfiguration = .default,
                 discoveryInfo: PeerDiscoveryInfo? = nil,
                 invitationPolicy: PeerInvitationPolicy = .acceptAll,
