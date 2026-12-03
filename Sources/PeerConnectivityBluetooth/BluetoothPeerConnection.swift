@@ -27,11 +27,36 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
     /// in line with TCP keepalive on the Network backend.
     internal struct Liveness {
         /// After this long without sending, the connection sends an empty keepalive message.
+        /// It is also how long the peer has to answer before the link can be closed.
         internal var keepaliveInterval : TimeInterval
-        /// After this long without receiving anything, the peer is treated as gone.
+        /// After this long without receiving anything, the peer may be treated as gone.
         internal var timeout : TimeInterval
 
         internal static let `default` = Liveness(keepaliveInterval: 10, timeout: 30)
+
+        internal enum Verdict : Equatable {
+            case wait
+            case sendKeepalive
+            case close
+        }
+
+        /// A peer is dropped only once it has been silent for `timeout` and has also left something
+        /// this side sent unanswered for a whole keepalive interval. A live peer answers at once,
+        /// even when its own timer runs late, so the verdict holds when either side's timer is
+        /// delayed by macOS App Nap. Times are system uptimes; `unansweredSince` is nil once the
+        /// peer has answered everything sent.
+        internal func verdict(now: TimeInterval,
+            lastSent: TimeInterval,
+            lastReceived: TimeInterval,
+            unansweredSince: TimeInterval?) -> Verdict {
+            if now - lastReceived >= timeout {
+                if let since = unansweredSince, now - since >= keepaliveInterval {
+                    return .close
+                }
+                return .sendKeepalive
+            }
+            return now - lastSent >= keepaliveInterval ? .sendKeepalive : .wait
+        }
     }
 
     fileprivate struct PendingWrite {
@@ -65,10 +90,11 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
     fileprivate var storedPeerCertificateChain : [SecCertificate]?
     fileprivate let liveness : Liveness
     fileprivate var livenessTimer : Timer?
-    /// System uptimes of the last bytes written, the last bytes read, and the last liveness check.
+    /// System uptimes of the last bytes written and read, and of the first send since the peer last
+    /// answered: a live peer replies to that within a keepalive interval.
     fileprivate var lastSent : TimeInterval = 0
     fileprivate var lastReceived : TimeInterval = 0
-    fileprivate var lastCheck : TimeInterval = 0
+    fileprivate var unansweredSince : TimeInterval?
 
     /// The peer's certificate, once the channel has verified it. The coordinator reads this from
     /// its own queue when the peer's identity frame arrives, which is always after verification.
@@ -195,6 +221,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
                 return
             }
             lastSent = ProcessInfo.processInfo.systemUptime
+            unansweredSince = unansweredSince ?? lastSent
             pendingWrites[0].offset += written
             if pendingWrites[0].offset == write.bytes.count {
                 pendingWrites.removeFirst().onProcessed?(nil)
@@ -212,6 +239,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
             }
             receivedBytes = true
             lastReceived = ProcessInfo.processInfo.systemUptime
+            unansweredSince = nil
             let output : BluetoothSecureChannel.Output
             do {
                 output = try channel.receive(Data(readBuffer[0..<count]))
@@ -238,7 +266,7 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
 
     fileprivate func startLivenessChecks() {
         let now = ProcessInfo.processInfo.systemUptime
-        (lastSent, lastReceived, lastCheck) = (now, now, now)
+        (lastSent, lastReceived) = (now, now)
         let interval = liveness.keepaliveInterval / 2
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.checkLiveness() }
         timer.tolerance = interval / 10
@@ -246,19 +274,21 @@ internal final class BluetoothPeerConnection : NSObject, NetworkPeerFrameSending
         livenessTimer = timer
     }
 
-    /// Runs every half keepalive interval: closes the link if the peer has been silent too long,
-    /// and sends a keepalive if this side has.
+    /// Runs every half keepalive interval: sends a keepalive if this side has been quiet, and
+    /// closes the link once the peer has been silent and left a keepalive unanswered.
     fileprivate func checkLiveness() {
         guard !isClosed else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        // A check that runs late (App Nap) may not have probed in time for the peer to answer,
-        // so it probes now and leaves the verdict to the next check.
-        let ranLate = now - lastCheck > liveness.keepaliveInterval
-        lastCheck = now
-        if !ranLate && now - lastReceived >= liveness.timeout {
-            close()
-        } else if ranLate || now - lastSent >= liveness.keepaliveInterval {
+        switch liveness.verdict(now: now, lastSent: lastSent, lastReceived: lastReceived, unansweredSince: unansweredSince) {
+        case .wait:
+            break
+        case .sendKeepalive:
+            // Starts the answer window now even if writes are stuck behind a full stream.
+            unansweredSince = unansweredSince ?? now
             sendKeepalive()
+        case .close:
+            NSLog("%@", "PeerConnectivity: Bluetooth peer sent nothing for \(Int(now - lastReceived)) seconds and did not answer a keepalive; closing the link")
+            close()
         }
     }
 

@@ -211,6 +211,32 @@ final class BluetoothPeerConnectionTests : XCTestCase {
         XCTAssertTrue(sent.allSatisfy { $0 == 0 }, "plaintext keepalives are empty messages")
     }
 
+    func testVerdictKeepsAQuietLiveLinkAndDropsASilentPeerAfterTheTimeout() {
+        let liveness = BluetoothPeerConnection.Liveness(keepaliveInterval: 10, timeout: 30)
+        func verdict(_ now: TimeInterval, sent: TimeInterval, received: TimeInterval,
+            unanswered: TimeInterval?) -> BluetoothPeerConnection.Liveness.Verdict {
+            return liveness.verdict(now: now, lastSent: sent, lastReceived: received, unansweredSince: unanswered)
+        }
+
+        // On time: quiet for under an interval waits, then probes.
+        XCTAssertEqual(verdict(5, sent: 0, received: 0, unanswered: nil), .wait)
+        XCTAssertEqual(verdict(10, sent: 0, received: 0, unanswered: nil), .sendKeepalive)
+        // A peer suspended after its last message at 0: probed at 10 and 20, dropped at 30.
+        XCTAssertEqual(verdict(25, sent: 20, received: 0, unanswered: 10), .wait)
+        XCTAssertEqual(verdict(30, sent: 20, received: 0, unanswered: 10), .close)
+    }
+
+    func testVerdictNeverDropsAPeerThisSideHasNotYetAsked() {
+        let liveness = BluetoothPeerConnection.Liveness(keepaliveInterval: 10, timeout: 30)
+        // This side's checks ran late (App Nap): 45 s pass with nothing sent. The peer gets a
+        // keepalive and a full interval to answer before the link is closed.
+        XCTAssertEqual(liveness.verdict(now: 45, lastSent: 0, lastReceived: 0, unansweredSince: nil), .sendKeepalive)
+        XCTAssertEqual(liveness.verdict(now: 50, lastSent: 45, lastReceived: 0, unansweredSince: 45), .sendKeepalive)
+        XCTAssertEqual(liveness.verdict(now: 55, lastSent: 45, lastReceived: 0, unansweredSince: 45), .close)
+        // A live peer whose own timer is late still answers at once, which resets the window.
+        XCTAssertEqual(liveness.verdict(now: 50, lastSent: 45, lastReceived: 46, unansweredSince: nil), .wait)
+    }
+
     func testQuietSideAnswersAKeepaliveBeforeItsOwnTimerWould() {
         // Its own timer would first send at 2 s. A keepalive arriving at 1.2 s is answered at
         // once, so a peer whose timer runs late (App Nap) is still heard from.
