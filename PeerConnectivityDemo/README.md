@@ -70,16 +70,22 @@ Multipeer is not wire-compatible with the others. Network and Bluetooth peers ea
 
 <img src="../docs/images/demo-wifi-bluetooth.png" alt="The demo with Both (Wi-Fi + Bluetooth) selected" width="280">
 
-Run the demo on the Mac with the **My Mac (Mac Catalyst)** destination and on the iPhone with the phone selected (Developer Mode on, phone unlocked). Allow Local Network and Bluetooth access when asked on each device. Keep both apps in the foreground: background Bluetooth is not supported yet.
+Run the demo on the Mac with the **My Mac (Mac Catalyst)** destination and on the iPhone with the phone selected (Developer Mode on, phone unlocked). Allow Local Network and Bluetooth access when asked on each device.
 
-Turn Wi-Fi and Bluetooth fully off in **Settings** (on the Mac, in the menu bar or System Settings). The Control Center toggles only disconnect, so they do not test anything.
+Keep the iPhone demo in front: peers are only reachable while the app is active. The demo keeps the screen awake while it is networking, but switching to another app suspends it, including to follow a remote session on the same phone, and the Mac then drops it (step 6). Follow along on the Mac.
+
+To turn the iPhone's Wi-Fi radio off mid-test, use **Airplane Mode** in Control Center, then turn Bluetooth back on there; Control Center does not suspend the app. The Control Center Wi-Fi button only disconnects from the network and leaves peer-to-peer Wi-Fi running, and opening Settings suspends the demo. Before a test starts, Settings is fine.
 
 1. **Bluetooth with Wi-Fi off.** Turn Wi-Fi off on both. Select **Bluetooth** and **Automatic** on both and tap **Start**. Each should discover the other, then show **Connected**; send a message each way.
 2. **Lost peer.** Tap **Stop** on the iPhone. About 5 seconds later the Mac's log should show the peer lost and **Discovered** should clear.
 3. **Shared key.** Select **Shared Key** on both with the same key (pass it with `PCNetworkPSKBase64` in each scheme's launch arguments rather than typing it). Repeat step 1. Then use different keys on each: they still discover each other but never connect.
-4. **Both radios.** Turn Wi-Fi on for both and select **Both**. Connect and send a message. Turn the iPhone's Wi-Fi off: the peer must stay **Connected** (no disconnect in the log) and messages keep arriving over Bluetooth. Turn Wi-Fi back on; the side that invited reconnects over Wi-Fi by itself.
+4. **Both radios.** Turn Wi-Fi on for both and select **Both**. Connect and send a message. Turn the iPhone's Wi-Fi off with Airplane Mode as above: the peer must stay **Connected** (no disconnect in the log) and messages keep arriving over Bluetooth. Turn Wi-Fi back on; the side that invited reconnects over Wi-Fi by itself.
 5. **Bluetooth off.** With **Bluetooth** selected, turn Bluetooth off on one device and tap **Start**: the log should show a browsing or advertising error rather than a silent wait.
+6. **Suspended peer.** While connected, switch the iPhone to another app. The Mac shows the peer lost after about 5 seconds and disconnected within about 35. With **Bluetooth** alone, the Mac's log says the peer "did not answer a keepalive".
+7. **Restart.** Relaunch the iPhone app, which gives it a new identity. The Mac drops the old instance and lists the new one once, connected within a few seconds. Over Wi-Fi, a killed app's old connection can linger for up to a minute until TCP keepalive notices.
 
 Note the devices, OS versions, and results of each step when reporting.
+
+For scripted runs, both apps print `PeerConnectivityDemo ...` lines for start, found and lost peers, the nearby list, connection changes and received messages. Launch the Mac app with `open -n --stdout <file> --stderr <file> --env NSUnbufferedIO=YES <app> --args ...` and the iPhone app with `xcrun devicectl device process launch --device <id> --terminate-existing <bundle id> ...`, passing `PCAutomatic PCAutoStart` and a backend argument, so neither side needs a tap. The iPhone must be unlocked for `devicectl` to launch it.
 
 See the [Network backend guide](../NetworkBackendGuide.md) for production guidance and limitations.
