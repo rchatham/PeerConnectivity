@@ -48,25 +48,27 @@ internal final class NetworkPeerConnectionRegistry<Connection: NetworkPeerConnec
         return lock.locked { entries[identity]?.connection }
     }
 
+    /**
+     Registers a connection for a peer. When the peer already has one, the tie-break keeps one of
+     the two and returns the other without closing it: the caller decides when to close it.
+
+     - Returns: The duplicate that lost the tie-break, or nil when the peer had no connection.
+       It is `connection` itself when the existing connection won.
+     */
     @discardableResult
     internal func register(_ connection: Connection,
         for identity: PeerIdentity,
-        direction: NetworkPeerConnectionDirection) -> Bool {
+        direction: NetworkPeerConnectionDirection) -> Connection? {
         return lock.locked {
             guard let existing = entries[identity] else {
                 entries[identity] = Entry(connection: connection, direction: direction)
-                return true
+                return nil
             }
 
             let winningDirection = duplicateResolver(localIdentity, identity, existing.direction, direction)
-            if winningDirection == existing.direction {
-                connection.cancel()
-                return false
-            } else {
-                existing.connection.cancel()
-                entries[identity] = Entry(connection: connection, direction: direction)
-                return true
-            }
+            guard winningDirection != existing.direction else { return connection }
+            entries[identity] = Entry(connection: connection, direction: direction)
+            return existing.connection
         }
     }
 
