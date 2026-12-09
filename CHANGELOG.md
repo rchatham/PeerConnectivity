@@ -26,6 +26,7 @@
   - Packaging: the internal transport seam now uses Swift `package` access so a transport can live in its own SwiftPM product; the Xcode project and podspec pass `-package-name PeerConnectivity`. No public API change
   - Tooling: the Swift package manifest uses Swift tools 6.0, so SwiftPM consumers need a Swift 6 toolchain (Xcode 16 or newer); the library remains compiled in Swift 5 language mode
   - Platforms: the minimum supported versions increase to iOS 13 and macOS 10.15; CocoaPods consumers need an Xcode version with those platform SDKs (Xcode 11 or newer)
+  - New: Android library in `android/` (Kotlin, API 29+). Android peers join `.networkFramework` sessions with iPhones and Macs on the same Wi-Fi network: NSD discovery, the same frames, admission and tie-break, and all three security modes. Pre-shared-key mode uses BouncyCastle TLS because Android has no TLS-PSK. `sendEvent` payloads arrive on Android only as raw data. See `docs/WireProtocol.md`; Bluetooth is not yet supported on Android
 
 * **0.7.0** Fixed deprecated NSKeyedUnarchiver and added modern type-safe messaging API
   - Fixed: Replaced deprecated `NSKeyedUnarchiver.unarchiveObject(with:)` with secure coding API
