@@ -69,6 +69,16 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
         internal var timeout : DispatchWorkItem
     }
 
+    /// A duplicate that lost the tie-break when both peers invited each other. The remote peer
+    /// may still be using it while it finishes admitting the winner, so it stays open for one
+    /// handshake timeout and still delivers data. Closing it at once made that peer report a
+    /// disconnect and reconnect within a second.
+    fileprivate struct RetiredConnection {
+        internal let connection : Connection
+        internal let identity : PeerIdentity
+        internal let closing : DispatchWorkItem
+    }
+
     fileprivate let localPeer : Peer
     fileprivate let registry : NetworkPeerConnectionRegistry<Connection>
     fileprivate let dataSender : NetworkPeerDataSender<Connection>
@@ -81,6 +91,8 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
     fileprivate var connectionIdentities : [ObjectIdentifier:PeerIdentity] = [:]
     /// Handshaken connections held pending until both peers admit each other.
     fileprivate var pendingAdmissions : [ObjectIdentifier:PendingAdmission] = [:]
+    /// At most one per peer, each closing within one handshake timeout.
+    fileprivate var retiredConnections : [ObjectIdentifier:RetiredConnection] = [:]
 
     internal init(localPeer: Peer,
         sessionObserver: Observable<PeerSessionEvent>,
@@ -176,6 +188,11 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
         var connectionToCancel : Connection?
         let event : PeerSessionEvent? = queue.sync {
             let identifier = ObjectIdentifier(connection)
+            if let retired = retiredConnections.removeValue(forKey: identifier) {
+                retired.closing.cancel()
+                connectionToCancel = retired.connection
+                return nil
+            }
             pendingAdmissions.removeValue(forKey: identifier)
             if let pending = pendingConnections.removeValue(forKey: identifier) {
                 pending.timeout.cancel()
@@ -201,6 +218,11 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
             }
             pendingConnections.removeAll()
             pendingAdmissions.removeAll()
+            retiredConnections.values.forEach {
+                $0.closing.cancel()
+                $0.connection.cancel()
+            }
+            retiredConnections.removeAll()
             connectionIdentities.removeAll()
             registry.cancelAll()
         }
@@ -360,14 +382,39 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
             return nil
         }
         let wasConnected = registry.connection(for: identity) != nil
-        let isRegistered = registry.register(connection, for: identity, direction: pending.direction)
-        guard isRegistered else { return nil }
+        let loser = registry.register(connection, for: identity, direction: pending.direction)
+        if let loser = loser {
+            retire(loser, of: identity)
+        }
+        guard loser !== connection else { return nil }
 
         removeConnectionIdentity(for: identity)
         connectionIdentities[ObjectIdentifier(connection)] = identity
         guard !wasConnected else { return nil }
         return .devicesChanged(peer: Peer(identity: identity, status: .connected),
             connectedPeers: connectedPeerSnapshot())
+    }
+
+    /// Keeps a tie-break loser open for one handshake timeout. By then the remote peer has
+    /// admitted the winner, so the loser can close without the peer seeing a disconnect: each
+    /// side closes its own end, and whichever close arrives second finds nothing to report.
+    fileprivate func retire(_ connection: Connection, of identity: PeerIdentity) {
+        // A peer only races one pair of invitations at a time, so an earlier loser can close now.
+        retiredConnections.filter { $0.value.identity == identity }.forEach { identifier, earlier in
+            retiredConnections.removeValue(forKey: identifier)
+            earlier.closing.cancel()
+            earlier.connection.cancel()
+        }
+        let identifier = ObjectIdentifier(connection)
+        connectionIdentities.removeValue(forKey: identifier)
+        let closing = DispatchWorkItem { [weak self, weak connection] in
+            guard let self = self, let connection = connection,
+                self.retiredConnections[ObjectIdentifier(connection)]?.connection === connection else { return }
+            self.retiredConnections.removeValue(forKey: ObjectIdentifier(connection))
+            connection.cancel()
+        }
+        retiredConnections[identifier] = RetiredConnection(connection: connection, identity: identity, closing: closing)
+        queue.asyncAfter(deadline: .now() + policy.handshakeTimeout, execute: closing)
     }
 
     fileprivate func rejectHandshake(from connection: Connection) {
@@ -423,7 +470,10 @@ internal final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending>
     }
 
     fileprivate func receiveData(_ data: Data, from connection: Connection) -> PeerSessionEvent? {
-        guard let identity = connectionIdentities[ObjectIdentifier(connection)] else { return nil }
+        let identifier = ObjectIdentifier(connection)
+        // A retired duplicate delivers what the remote peer sent before it switched to the winner.
+        guard let identity = connectionIdentities[identifier] ?? retiredConnections[identifier]?.identity,
+            registry.connection(for: identity) != nil else { return nil }
         return .didReceiveData(peer: Peer(identity: identity, status: .connected), data: data)
     }
 
