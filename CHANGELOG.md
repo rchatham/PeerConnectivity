@@ -21,6 +21,7 @@
   - Fixed: Network backend now reports `.lostPeer` when a peer stops advertising and Bonjour hands its service name to another advertiser, which happens when devices share a default name. Bonjour reports that as changed metadata rather than a removal, so the peer was never lost and inviting it could connect to whoever took over the name
   - Fixed: when two peers invite each other at the same moment, neither reports the other disconnected and connected again within a second. Each side keeps the one connection the tie-break prefers; the losing duplicate now stays open for one handshake timeout (10 seconds by default) instead of closing at once, so the other side can finish switching to the winner, and data already sent on the loser still arrives
   - Packaging: the core target now links both Network.framework and MultipeerConnectivity.framework
+  - Packaging: the internal transport seam now uses Swift `package` access so a transport can live in its own SwiftPM product; the Xcode project and podspec pass `-package-name PeerConnectivity`. No public API change
   - Tooling: the Swift package manifest uses Swift tools 6.0, so SwiftPM consumers need a Swift 6 toolchain (Xcode 16 or newer); the library remains compiled in Swift 5 language mode
   - Platforms: the minimum supported versions increase to iOS 13 and macOS 10.15; CocoaPods consumers need an Xcode version with those platform SDKs (Xcode 11 or newer)
 
