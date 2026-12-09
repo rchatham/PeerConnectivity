@@ -108,10 +108,17 @@ public enum PeerConnectionBackend : Equatable {
 
      This backend lives in the `PeerConnectivityBluetooth` product so apps that do not use it
      never link Core Bluetooth. Create the manager with
-     `PeerConnectionManager(bluetoothServiceType:)` from that product; passing `.bluetooth`
-     to `init(serviceType:...backend:)` is a programmer error.
+     `PeerConnectionManager(serviceType:links:)` from that product, passing `.bluetooth`;
+     passing `.bluetooth` to `init(serviceType:...backend:)` is a programmer error.
      */
     case bluetooth
+    /**
+     Use the Network framework and Bluetooth LE at the same time. A peer reachable over both
+     radios is connected over both and reported once, and stays connected while either link is
+     up. Create the manager with `PeerConnectionManager(serviceType:links:)` from the
+     `PeerConnectivityBluetooth` product, passing `.all`.
+     */
+    case networkFrameworkAndBluetooth
 }
 
 /**
@@ -360,7 +367,27 @@ public class PeerConnectionManager {
     
     // MARK: Initializer
     /**
-     Initializer for a connection manager. Requires the requested service type. If the connectionType and displayName are not specified the connection manager defaults to .Automatic and using the localized host name where available, falling back to the process host name. The `PeerConnectivityUI` product provides an iOS convenience initializer that uses the current device name.
+     The display name used when an initializer is not given one: the computer's name on macOS,
+     and the local host name elsewhere.
+
+     It is read without a network lookup. `ProcessInfo.hostName` resolves the name over DNS, which
+     with Wi-Fi off can block an app's launch long enough for iOS to terminate it, exactly when a
+     Bluetooth app is most likely to be offline.
+     */
+    public static var defaultDisplayName : String {
+        #if os(macOS)
+        if let computerName = Host.current().localizedName, !computerName.isEmpty {
+            return computerName
+        }
+        #endif
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buffer, buffer.count) == 0 else { return "Peer" }
+        let hostName = String(cString: buffer)
+        return hostName.isEmpty ? "Peer" : hostName
+    }
+
+    /**
+     Initializer for a connection manager. Requires the requested service type. If the connectionType and displayName are not specified the connection manager defaults to .Automatic and `defaultDisplayName`. The `PeerConnectivityUI` product provides an iOS convenience initializer that uses the current device name.
      
      - parameter serviceType: The requested service type describing the channel on which peers are able to connect. Use `isValidServiceType(_:)` to validate caller-provided values before initialization.
      - parameter connectionType: Takes a PeerConnectionType case determining the default behavior of the framework.
@@ -379,13 +406,7 @@ public class PeerConnectionManager {
      */
     public convenience init(serviceType: ServiceType,
                 connectionType: PeerConnectionType = .automatic,
-                displayName: String = {
-                    #if os(macOS)
-                    return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-                    #else
-                    return ProcessInfo.processInfo.hostName
-                    #endif
-                }(),
+                displayName: String = PeerConnectionManager.defaultDisplayName,
                 securityConfiguration: PeerSecurityConfiguration = .default,
                 discoveryInfo: PeerDiscoveryInfo? = nil,
                 invitationPolicy: PeerInvitationPolicy = .acceptAll,
@@ -443,7 +464,7 @@ public class PeerConnectionManager {
         switch backend {
         case .multipeerConnectivity:
             self.peer = Peer(displayName: sanitizedDisplayName)
-        case .networkFramework, .bluetooth:
+        case .networkFramework, .bluetooth, .networkFrameworkAndBluetooth:
             self.peer = Peer(networkDisplayName: sanitizedDisplayName)
         }
         self.securityConfiguration = securityConfiguration
@@ -498,9 +519,9 @@ public class PeerConnectionManager {
                 return .networkFramework(security: networkSecurity)
             }
             fatalError("PeerConnectivity: Network framework backend requires iOS 13.0 or macOS 10.15")
-        case .bluetooth:
-            fatalError("PeerConnectivity: the Bluetooth backend is in the PeerConnectivityBluetooth product; "
-                + "create the manager with PeerConnectionManager(bluetoothServiceType:)")
+        case .bluetooth, .networkFrameworkAndBluetooth:
+            fatalError("PeerConnectivity: Bluetooth backends are in the PeerConnectivityBluetooth product; "
+                + "create the manager with PeerConnectionManager(serviceType:links:)")
         }
     }
 
