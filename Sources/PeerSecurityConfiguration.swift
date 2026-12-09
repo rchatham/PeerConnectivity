@@ -14,14 +14,19 @@ import MultipeerConnectivity
 
  Certificate data is supplied by MultipeerConnectivity and should be treated as unauthenticated until
  your policy validates it. The default `.acceptAll` policy preserves PeerConnectivity's historical
- behavior.
+ behavior for MultipeerConnectivity.
+
+ With `PeerConnectionNetworkSecurity.certificate(identity:)` (Network framework and Bluetooth), the
+ policy must make the trust decision: `.acceptAll` and `.requireCertificate` reject every peer and
+ emit `PeerConnectionError.certificatePolicyRequired`. Use `.custom(_:)` there.
  */
 public enum PeerCertificatePolicy {
     /**
      Accept every peer certificate, including missing certificates.
 
      This preserves PeerConnectivity's historical behavior and is convenient for local discovery, but
-     it does not authenticate peers.
+     it does not authenticate peers. With `.certificate(identity:)` network security it fails
+     closed and rejects every peer.
      */
     case acceptAll
     /**
@@ -30,6 +35,9 @@ public enum PeerCertificatePolicy {
     case rejectAll
     /**
      Accept only peers that provide a non-empty certificate chain.
+
+     With `.certificate(identity:)` network security every peer presents a chain, so this would
+     accept any certificate holder; it fails closed and rejects every peer instead.
      */
     case requireCertificate
     /**

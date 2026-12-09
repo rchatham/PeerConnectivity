@@ -35,9 +35,42 @@ final class BluetoothPeerTransportTests : XCTestCase {
 
     func testManagersWithCertificatesConnectAndExchangeData() throws {
         let radio = SimulatedBluetoothRadio()
+        let alice = makeManager("Alice", security: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.alice)), radio: radio,
+            securityConfiguration: try pinning(.bob))
+        let bob = makeManager("Bob", security: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.bob)), radio: radio,
+            securityConfiguration: try pinning(.alice))
+        assertConnectsAndExchangesData(alice, bob)
+    }
+
+    func testCertificatesWithoutAnExplicitTrustDecisionFailClosed() throws {
+        let radio = SimulatedBluetoothRadio()
+        // The default configuration's `.acceptAll` makes no trust decision in certificate mode.
         let alice = makeManager("Alice", security: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.alice)), radio: radio)
         let bob = makeManager("Bob", security: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.bob)), radio: radio)
-        assertConnectsAndExchangesData(alice, bob)
+        let rejected = expectation(description: "both sides report the missing trust decision")
+        rejected.expectedFulfillmentCount = 2
+        rejected.assertForOverFulfill = false
+        let connected = expectation(description: "no connection")
+        connected.isInverted = true
+        [alice, bob].forEach { manager in
+            manager.listenOn({ event in
+                switch event {
+                case .error(let error):
+                    if case PeerConnectionError.certificatePolicyRequired? = error as? PeerConnectionError {
+                        rejected.fulfill()
+                    }
+                case .devicesChanged(_, let peers) where !peers.isEmpty:
+                    connected.fulfill()
+                default: break
+                }
+            }, withKey: "test")
+        }
+        alice.startBrowsingOnly()
+        bob.startAdvertisingOnly()
+        wait(for: [rejected], timeout: 10)
+        wait(for: [connected], timeout: 0.5)
+        XCTAssertTrue(alice.connectedPeers.isEmpty)
+        XCTAssertTrue(bob.connectedPeers.isEmpty)
     }
 
     func testPeersThatFindEachOtherAtOnceSettleOnOneConnection() {
@@ -211,10 +244,12 @@ final class BluetoothPeerTransportTests : XCTestCase {
         connectionType: PeerConnectionType = .automatic,
         discoveryInfo: PeerDiscoveryInfo? = nil,
         now: @escaping () -> Date = Date.init,
-        browserCreated: ((BluetoothPeerBrowserTransport) -> Void)? = nil) -> PeerConnectionManager {
+        browserCreated: ((BluetoothPeerBrowserTransport) -> Void)? = nil,
+        securityConfiguration: PeerSecurityConfiguration = .default) -> PeerConnectionManager {
         let manager = PeerConnectionManager(serviceType: "bt-test",
             connectionType: connectionType,
             displayName: name,
+            securityConfiguration: securityConfiguration,
             discoveryInfo: discoveryInfo,
             networkSecurity: security,
             transportFactory: .bluetooth(security: security, radio: radio.radio, now: now, browserCreated: browserCreated))
@@ -253,6 +288,19 @@ final class BluetoothPeerTransportTests : XCTestCase {
         XCTAssertEqual(alice.connectedPeers.map { $0.displayName }, ["Bob"], file: file, line: line)
         alice.sendData(payload)
         wait(for: [received], timeout: 10)
+    }
+
+    /// A certificate policy that accepts only `peer`'s fixture certificate.
+    private func pinning(_ peer: PeerNetworkCertificateFixtures.Name) throws -> PeerSecurityConfiguration {
+        let pinned = try PeerNetworkCertificateFixtures.certificateData(peer)
+        return PeerSecurityConfiguration(encryptionPreference: .required,
+            securityIdentity: nil,
+            certificatePolicy: .custom { _, chain, decide in
+                guard let leaf = chain?.first, CFGetTypeID(leaf as CFTypeRef) == SecCertificateGetTypeID() else {
+                    return decide(false)
+                }
+                decide(SecCertificateCopyData(leaf as! SecCertificate) as Data == pinned)
+            })
     }
 
     /// Manager events hop through observers asynchronously.

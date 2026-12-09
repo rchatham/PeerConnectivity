@@ -138,6 +138,14 @@ public enum PeerConnectionError : Error {
      `PeerConnectionManager.isValidNetworkDiscoveryInfo(_:)`. Advertising does not start.
      */
     case invalidDiscoveryInfo
+    /**
+     A peer was rejected because `PeerConnectionNetworkSecurity.certificate(identity:)` is in use
+     with a `certificatePolicy` that makes no trust decision (`.acceptAll` or
+     `.requireCertificate`). Certificate mode fails closed: set `.custom(_:)` to pin or validate
+     certificates, or `.custom { _, _, decide in decide(true) }` to accept any certificate holder
+     deliberately.
+     */
+    case certificatePolicyRequired
 }
 
 /**

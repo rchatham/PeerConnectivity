@@ -111,7 +111,13 @@ How it works:
 3. On accept, the peer sends an `admitted` frame. A peer is reported connected only after **both** sides have accepted each other, so neither side can send data the other would drop. On reject, the timeout, or a protocol violation, the connection is canceled and nothing is reported.
 4. The policy must decide within the 10-second handshake timeout. Repeated or late decisions are ignored.
 
-Binding responsibility: the library binds the certificate to the *connection*, but the handshake identifier and display name are still self-asserted. With `.acceptAll` or `.requireCertificate`, any certificate holder is accepted and can claim any name. Use `.custom` and bind the certificate to the peer you expect, for example with a pinned-fingerprint store keyed by identifier. Certificate-mode peers interoperate only with other certificate-mode peers.
+**Certificate mode fails closed.** It requires an explicit trust decision, so the policy must be `.custom`. `.acceptAll` and `.requireCertificate` make no decision here (every certificate-mode peer presents a chain), so with either one every peer is rejected and `.error(PeerConnectionError.certificatePolicyRequired)` is emitted. That includes `PeerSecurityConfiguration.default` and `.encrypted`, which keep `.acceptAll` for MultipeerConnectivity compatibility. The same rule applies to every link from `PeerConnectivityBluetooth`. To accept any certificate holder on purpose, for example in a test, say so:
+
+```swift
+certificatePolicy: .custom { _, _, decide in decide(true) } // encryption without authentication
+```
+
+Binding responsibility: the library binds the certificate to the *connection*, but the handshake identifier and display name are still self-asserted. A policy that accepts any certificate lets any certificate holder claim any name. Bind the certificate to the peer you expect, for example with a pinned-fingerprint store keyed by identifier. Certificate-mode peers interoperate only with other certificate-mode peers.
 
 `.unauthenticated` is plaintext TCP. It remains available only for migration compatibility and diagnostics and must not be used for sensitive data.
 

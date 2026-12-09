@@ -147,8 +147,11 @@ public enum PeerConnectionNetworkSecurity : Equatable {
      The decision must be made within the Network handshake timeout (10 seconds).
      A `.receivedCertificate` event is emitted for observation, matching MultipeerConnectivity.
 
-     - Warning: With `.acceptAll`, any peer holding any certificate is accepted. Use
-       `.custom(_:)` to pin or validate certificates.
+     - Important: Certificate mode fails closed. `.acceptAll` and `.requireCertificate`
+       (including the `.default` and `.encrypted` configurations) make no trust decision here,
+       so every peer is rejected and `.error(PeerConnectionError.certificatePolicyRequired)` is
+       emitted. Use `.custom(_:)` to pin or validate certificates; accepting any certificate
+       holder takes an explicit `.custom { _, _, decide in decide(true) }`.
      */
     case certificate(identity: SecIdentity)
 }
@@ -525,8 +528,22 @@ public class PeerConnectionManager {
         }
     }
 
+    /**
+     Whether certificate trust must come from an explicit decision. Network and Bluetooth
+     certificate mode always receives a proven chain, so `.acceptAll` and `.requireCertificate`
+     would admit any certificate holder; they fail closed there instead.
+     */
+    internal var requiresExplicitCertificateTrust : Bool {
+        guard backend != .multipeerConnectivity, case .certificate = networkSecurity else { return false }
+        return true
+    }
+
     internal func handleCertificate(peer: Peer, certificate: [Any]?, handler: @escaping (Bool) -> Void) {
         switch securityConfiguration.certificatePolicy {
+        case .acceptAll where requiresExplicitCertificateTrust,
+             .requireCertificate where requiresExplicitCertificateTrust:
+            handler(false)
+            emit(.error(PeerConnectionError.certificatePolicyRequired))
         case .acceptAll:
             handler(true)
         case .rejectAll:
