@@ -15,6 +15,8 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 
 /**
  * Main entry point, mirroring Swift's `PeerConnectionManager` on the Network backend. Peers
@@ -159,17 +161,12 @@ public class PeerConnectionManager(
     /** Connects to a found peer. The invitation context is public, unauthenticated metadata. */
     public fun invitePeer(peer: Peer, context: ByteArray? = null, timeoutSeconds: Double = 30.0) {
         val address = synchronized(lock) { endpoints[peer.identity] } ?: return
-        io.execute {
-            val socket = Socket()
-            try {
-                socket.connect(address, policy.handshakeTimeoutSeconds.times(1000).toInt())
-                // After connect: Android only has a descriptor to configure once connected.
-                socketConfigurator.configure(socket, policy)
-                val stream = SecureChannel.client(socket, security)
-                attach(stream, Direction.OUTBOUND, PeerInvitation(context, timeoutSeconds))
-            } catch (_: Exception) {
-                runCatching { socket.close() }
-            }
+        val socket = Socket()
+        secureInBackground(socket, Direction.OUTBOUND) {
+            socket.connect(address, handshakeTimeoutMillis)
+            // After connect: Android only has a descriptor to configure once connected.
+            socketConfigurator.configure(socket, policy)
+            SecureChannel.client(socket, security) to PeerInvitation(context, timeoutSeconds)
         }
     }
 
@@ -180,17 +177,47 @@ public class PeerConnectionManager(
             } catch (_: Exception) {
                 break
             }
+            secureInBackground(socket, Direction.INBOUND) {
+                socketConfigurator.configure(socket, policy)
+                SecureChannel.server(socket, security) to null
+            }
+        }
+    }
+
+    private val handshakeTimeoutMillis: Int get() = (policy.handshakeTimeoutSeconds * 1000).toInt()
+
+    /** Connections still in TCP connect or TLS, before the coordinator's own pending limit applies. */
+    private val handshakeSlots = Semaphore(policy.maxPendingConnections)
+    private val deadlines = Executors.newSingleThreadScheduledExecutor(daemonThreads("PeerConnectivity.Deadlines"))
+
+    /**
+     * Connects and secures [socket] on an I/O thread within one absolute handshake timeout,
+     * with at most `maxPendingConnections` handshakes in flight. A peer that stalls or trickles
+     * bytes is closed when the deadline passes, not just when one read goes quiet.
+     */
+    private fun secureInBackground(socket: Socket, direction: Direction, handshake: () -> Pair<SecuredStream, PeerInvitation?>) {
+        if (!handshakeSlots.tryAcquire()) {
+            runCatching { socket.close() }
+            return
+        }
+        val deadline = deadlines.schedule({ runCatching { socket.close() } }, handshakeTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+        try {
             io.execute {
                 try {
-                    socketConfigurator.configure(socket, policy)
-                    socket.soTimeout = policy.handshakeTimeoutSeconds.times(1000).toInt()
-                    val stream = SecureChannel.server(socket, security)
-                    socket.soTimeout = 0
-                    attach(stream, Direction.INBOUND, null)
+                    val (stream, invitation) = handshake()
+                    if (!deadline.cancel(false)) throw java.io.IOException("PeerConnectivity: handshake timed out")
+                    attach(stream, direction, invitation)
                 } catch (_: Exception) {
+                    deadline.cancel(false)
                     runCatching { socket.close() }
+                } finally {
+                    handshakeSlots.release()
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            deadline.cancel(false)
+            handshakeSlots.release()
+            runCatching { socket.close() }
         }
     }
 

@@ -141,6 +141,39 @@ class LoopbackManagerTests {
         assertTrue(managers.all { it.connectedPeers.isEmpty() })
     }
 
+    @Test
+    fun handshakeDeadlineClosesPeersThatTrickleBytes() {
+        val network = FakeNetwork()
+        val discovery = network.discovery()
+        val manager = PeerConnectionManager(serviceType = "pc-test", displayName = "A",
+            security = PeerNetworkSecurity.PreSharedKey(ByteArray(32) { 1 }), discovery = discovery,
+            callbackExecutor = direct, policy = PeerConnectionPolicy(handshakeTimeoutSeconds = 1.0)).also { managers += it }
+        network.discovery().startBrowsing("_pc-test._tcp", object : PeerDiscovery.Listener {
+            override fun found(serviceKey: String, txtRecord: Map<String, String>, host: InetAddress, port: Int) {
+                portHolder = port
+            }
+            override fun lost(serviceKey: String) = Unit
+            override fun failed(error: Throwable) = Unit
+        })
+        manager.start()
+        val socket = java.net.Socket(InetAddress.getLoopbackAddress(), portHolder)
+        // One byte every 300 ms never lets a single read time out; only an absolute deadline closes it.
+        val started = System.nanoTime()
+        val closed = runCatching {
+            repeat(20) {
+                socket.getOutputStream().write(0x16)
+                socket.getOutputStream().flush()
+                Thread.sleep(300)
+            }
+        }.isFailure || socket.getInputStream().read() == -1
+        val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
+        assertTrue("trickling peer was not closed", closed)
+        assertTrue("closed after ${elapsed}s, not near the 1s deadline", elapsed < 4.0)
+        socket.close()
+    }
+
+    @Volatile private var portHolder = 0
+
     private fun pinning(expected: java.security.cert.X509Certificate) =
         PeerCertificatePolicy.Custom { _, chain, decide -> decide(chain.firstOrNull() == expected) }
 

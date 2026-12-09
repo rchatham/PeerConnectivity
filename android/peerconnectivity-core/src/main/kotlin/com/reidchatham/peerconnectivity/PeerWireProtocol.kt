@@ -11,7 +11,6 @@
 package com.reidchatham.peerconnectivity
 
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.util.Base64
 
 /** Protocol version carried in the handshake and the `pc-v` TXT key. */
@@ -48,39 +47,60 @@ internal class PeerFrame(val kind: FrameKind, val payload: ByteArray = ByteArray
 
 internal class InvalidFrameException : Exception("PeerConnectivity: invalid frame")
 
-/** Incremental decoder. After one invalid frame it stays terminal, as the Swift decoder does. */
+/**
+ * Incremental decoder. Each payload is allocated once from its header and filled as bytes
+ * arrive, so a large frame delivered in small reads is never re-copied. After one invalid
+ * frame it stays terminal, as the Swift decoder does.
+ */
 internal class PeerFrameDecoder {
-    private val buffer = ByteArrayOutputStream()
-    private var pending = ByteArray(0)
+    private val header = ByteArray(PeerFrame.HEADER_LENGTH)
+    private var headerFilled = 0
+    private var kind: FrameKind? = null
+    private var payload: ByteArray? = null
+    private var payloadFilled = 0
     private var isTerminal = false
 
     @Throws(InvalidFrameException::class)
     fun append(data: ByteArray, offset: Int = 0, length: Int = data.size): List<PeerFrame> {
         if (isTerminal) throw InvalidFrameException()
-        buffer.reset()
-        buffer.write(pending)
-        buffer.write(data, offset, length)
-        val bytes = buffer.toByteArray()
         val frames = mutableListOf<PeerFrame>()
-        var position = 0
-        while (bytes.size - position >= PeerFrame.HEADER_LENGTH) {
-            val kind = FrameKind.of(bytes[position].toInt() and 0xFF)
-            val payloadLength = ((bytes[position + 1].toLong() and 0xFF) shl 24) or
-                ((bytes[position + 2].toLong() and 0xFF) shl 16) or
-                ((bytes[position + 3].toLong() and 0xFF) shl 8) or
-                (bytes[position + 4].toLong() and 0xFF)
-            if (kind == null || payloadLength > PeerFrame.MAX_PAYLOAD_LENGTH) {
-                isTerminal = true
-                pending = ByteArray(0)
-                throw InvalidFrameException()
+        var position = offset
+        val end = offset + length
+        while (position < end) {
+            val body = payload
+            if (body == null) {
+                val count = minOf(PeerFrame.HEADER_LENGTH - headerFilled, end - position)
+                data.copyInto(header, headerFilled, position, position + count)
+                headerFilled += count
+                position += count
+                if (headerFilled == PeerFrame.HEADER_LENGTH) startPayload()
+            } else {
+                val count = minOf(body.size - payloadFilled, end - position)
+                data.copyInto(body, payloadFilled, position, position + count)
+                payloadFilled += count
+                position += count
             }
-            val end = position + PeerFrame.HEADER_LENGTH + payloadLength.toInt()
-            if (end > bytes.size) break
-            frames += PeerFrame(kind, bytes.copyOfRange(position + PeerFrame.HEADER_LENGTH, end))
-            position = end
+            val ready = payload
+            if (ready != null && payloadFilled == ready.size) {
+                frames += PeerFrame(kind!!, ready)
+                payload = null
+                headerFilled = 0
+            }
         }
-        pending = bytes.copyOfRange(position, bytes.size)
         return frames
+    }
+
+    private fun startPayload() {
+        val parsedKind = FrameKind.of(header[0].toInt() and 0xFF)
+        val length = ((header[1].toLong() and 0xFF) shl 24) or ((header[2].toLong() and 0xFF) shl 16) or
+            ((header[3].toLong() and 0xFF) shl 8) or (header[4].toLong() and 0xFF)
+        if (parsedKind == null || length > PeerFrame.MAX_PAYLOAD_LENGTH) {
+            isTerminal = true
+            throw InvalidFrameException()
+        }
+        kind = parsedKind
+        payload = ByteArray(length.toInt())
+        payloadFilled = 0
     }
 }
 
