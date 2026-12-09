@@ -11,6 +11,8 @@ each other, over a shared Wi-Fi network. The wire format is specified in
 | `peerconnectivity` | Android library: NSD discovery, main-thread callbacks, TCP keepalive. |
 | `sample` | App that talks to the iOS `PeerConnectivityDemo` in Network mode. |
 
+<img src="../docs/images/android-sample.png" alt="Android sample app after Start" width="300">
+
 ## Usage
 
 ```kotlin
