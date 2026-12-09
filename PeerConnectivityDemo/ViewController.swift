@@ -9,6 +9,7 @@
 import Foundation
 import UIKit
 import PeerConnectivity
+import PeerConnectivityBluetooth
 
 class ViewController: UIViewController {
 
@@ -51,7 +52,7 @@ class ViewController: UIViewController {
 
     fileprivate enum NetworkSecurity : String {
         case unauthenticated = "Unauthenticated"
-        case tlsSharedKey = "TLS Shared Key"
+        case tlsSharedKey = "Shared Key"
     }
 
     fileprivate var pcm : PeerConnectionManager!
@@ -84,7 +85,7 @@ class ViewController: UIViewController {
     fileprivate let browsingBadgeLabel = UILabel()
     fileprivate let connectedBadgeLabel = UILabel()
     fileprivate let localPeerLabel = UILabel()
-    fileprivate let backendControl = UISegmentedControl(items: ["Multipeer", "Network"])
+    fileprivate let backendControl = UISegmentedControl(items: ["Multipeer", "Network", "Bluetooth", "Both"])
     fileprivate let connectionBehaviorControl = UISegmentedControl(items: ["Automatic", "Require Invitation"])
     fileprivate let securityControl = UISegmentedControl()
     fileprivate let backendDetailLabel = UILabel()
@@ -118,7 +119,11 @@ class ViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         title = "Peer Demo"
-        backendControl.selectedSegmentIndex = ProcessInfo.processInfo.arguments.contains("PCNetworkBackend") ? 1 : 0
+        backendControl.selectedSegmentIndex = ViewController.launchBackendIndex
+        if ProcessInfo.processInfo.arguments.contains("PCAutomatic") {
+            multipeerConnectionBehavior = .automatic
+            networkConnectionBehavior = .automatic
+        }
         configureLayout()
         configureActions()
         _ = configureManager()
@@ -163,21 +168,46 @@ private extension ViewController {
         return arguments[index + 1]
     }
 
-    var selectedBackend : PeerConnectionBackend {
-        return backendControl.selectedSegmentIndex == 1 ? .networkFramework : .multipeerConnectivity
+    /// Launch arguments `PCNetworkBackend`, `PCBluetoothBackend` and `PCBothBackends` preselect a backend.
+    static var launchBackendIndex : Int {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("PCBothBackends") { return 3 }
+        if arguments.contains("PCBluetoothBackend") { return 2 }
+        if arguments.contains("PCNetworkBackend") { return 1 }
+        return 0
     }
 
+    var selectedBackend : PeerConnectionBackend {
+        switch backendControl.selectedSegmentIndex {
+        case 1: return .networkFramework
+        case 2: return .bluetooth
+        case 3: return .networkFrameworkAndBluetooth
+        default: return .multipeerConnectivity
+        }
+    }
+
+    /// The Network, Bluetooth and combined backends share `PeerConnectionNetworkSecurity` and
+    /// app-owned invitations, so they share the demo's security and invitation controls.
     var isNetworkBackend : Bool {
-        return selectedBackend == .networkFramework
+        return selectedBackend != .multipeerConnectivity
+    }
+
+    var usesBluetooth : Bool {
+        return selectedBackend == .bluetooth || selectedBackend == .networkFrameworkAndBluetooth
     }
 
     var backendName : String {
-        return isNetworkBackend ? "Network.framework" : "MultipeerConnectivity"
+        switch selectedBackend {
+        case .networkFramework: return "Network.framework"
+        case .bluetooth: return "Bluetooth LE"
+        case .networkFrameworkAndBluetooth: return "Wi-Fi + Bluetooth"
+        default: return "MultipeerConnectivity"
+        }
     }
 
     var securitySummary : String {
         if isNetworkBackend {
-            return networkSecurity == .unauthenticated ? "Network unauthenticated" : "Network TLS shared key"
+            return "\(backendName) " + (networkSecurity == .unauthenticated ? "unauthenticated" : "shared key")
         }
         return multipeerSecurity == .compatible ? "Multipeer compatible encryption" : "Multipeer required encryption"
     }
@@ -225,17 +255,30 @@ private extension ViewController {
         pcm?.stop()
         pcm?.removeAllListeners()
 
-        let requestedDisplayName = ViewController.argumentValue(for: "PCDisplayName") ?? ProcessInfo.processInfo.hostName
+        // Not `ProcessInfo.hostName`: it resolves over DNS and, with Wi-Fi off, blocked launch until iOS killed the app.
+        let requestedDisplayName = ViewController.argumentValue(for: "PCDisplayName") ?? PeerConnectionManager.defaultDisplayName
         let displayName = Peer.sanitizedDisplayName(requestedDisplayName)
-        pcm = PeerConnectionManager(
-            serviceType: "local",
-            connectionType: selectedConnectionBehavior.connectionType,
-            displayName: displayName,
-            securityConfiguration: selectedMultipeerSecurityConfiguration,
-            invitationPolicy: .acceptAll,
-            backend: selectedBackend,
-            networkSecurity: selectedNetworkSecurity
-        )
+        if usesBluetooth {
+            pcm = PeerConnectionManager(
+                serviceType: "local",
+                links: selectedBackend == .bluetooth ? .bluetooth : .all,
+                connectionType: selectedConnectionBehavior.connectionType,
+                displayName: displayName,
+                securityConfiguration: selectedMultipeerSecurityConfiguration,
+                invitationPolicy: .acceptAll,
+                networkSecurity: selectedNetworkSecurity
+            )
+        } else {
+            pcm = PeerConnectionManager(
+                serviceType: "local",
+                connectionType: selectedConnectionBehavior.connectionType,
+                displayName: displayName,
+                securityConfiguration: selectedMultipeerSecurityConfiguration,
+                invitationPolicy: .acceptAll,
+                backend: selectedBackend,
+                networkSecurity: selectedNetworkSecurity
+            )
+        }
         pcm.listenOn({ [weak self] event in
             self?.handlePeerConnectionEvent(event)
         }, withKey: "demo.events")
@@ -269,7 +312,9 @@ private extension ViewController {
     func applyDebugNetworkPSKArgument() {
         #if DEBUG
         guard let value = ViewController.argumentValue(for: "PCNetworkPSKBase64") else { return }
-        backendControl.selectedSegmentIndex = 1
+        if !isNetworkBackend {
+            backendControl.selectedSegmentIndex = 1
+        }
         networkSecurity = .tlsSharedKey
         networkPSKTextField.text = value
         #endif
@@ -531,8 +576,8 @@ private extension ViewController {
             securityControl.insertSegment(withTitle: NetworkSecurity.unauthenticated.rawValue, at: 0, animated: false)
             securityControl.insertSegment(withTitle: NetworkSecurity.tlsSharedKey.rawValue, at: 1, animated: false)
             securityDetailLabel.text = networkSecurity == .unauthenticated
-                ? "Plain TCP · non-sensitive local testing only"
-                : "TLS shared-key group membership authentication · not individual peer identity"
+                ? "Plaintext · non-sensitive local testing only"
+                : "Shared-key group membership authentication and encryption · not individual peer identity"
         } else {
             securityControl.insertSegment(withTitle: MultipeerSecurity.compatible.rawValue, at: 0, animated: false)
             securityControl.insertSegment(withTitle: MultipeerSecurity.requireEncryption.rawValue, at: 1, animated: false)
@@ -589,15 +634,22 @@ private extension ViewController {
         }
         if isNetworkBackend {
             if networkSecurity == .unauthenticated {
-                hints.append("Network traffic is plaintext and unauthenticated; do not send sensitive data.")
+                hints.append("Traffic is plaintext and unauthenticated; do not send sensitive data.")
             } else {
-                hints.append("TLS-PSK authenticates shared-key group membership, not an individual peer. Both peers need identical key bytes.")
+                hints.append("A shared key authenticates group membership, not an individual peer. Both peers need identical key bytes.")
             }
         } else {
             hints.append("Multipeer encryption alone does not authenticate peers; the demo uses a nil identity and accepts all certificates, leaving it vulnerable to MITM attacks.")
         }
         if isNetworking && discoveredPeers.isEmpty && connectedPeers.isEmpty {
-            hints.append("No peers yet. Confirm both devices use the same service type, have Wi‑Fi turned on, and accepted Local Network permission.")
+            switch selectedBackend {
+            case .bluetooth:
+                hints.append("No peers yet. Confirm both devices chose Bluetooth, have Bluetooth turned on, and allowed Bluetooth access. Bluetooth reaches about a room.")
+            case .networkFrameworkAndBluetooth:
+                hints.append("No peers yet. Confirm both devices chose Both, and have Wi‑Fi or Bluetooth turned on with Local Network and Bluetooth access allowed.")
+            default:
+                hints.append("No peers yet. Confirm both devices use the same service type, have Wi‑Fi turned on, and accepted Local Network permission.")
+            }
         }
         if isNetworking && !mode.isAdvertising {
             hints.append("Advertising is disabled. Another device cannot discover this one unless it is already connected or this mode changes.")
@@ -785,8 +837,11 @@ private extension ViewController {
             appendLog(kind: "session.ready", detail: "Manager ready")
         case .started:
             print("PeerConnectivityDemo started networking")
+            // Peers are only reachable while the app is in front, so keep the screen awake.
+            UIApplication.shared.isIdleTimerDisabled = true
             appendLog(kind: "session.started", detail: mode.rawValue)
         case .ended:
+            UIApplication.shared.isIdleTimerDisabled = false
             appendLog(kind: "session.ended", detail: "Manager stopped")
         case .devicesChanged(let peer, let peers):
             print("PeerConnectivityDemo devices changed: \(peer.displayName) \(peer.status) connected: \(peers.map { $0.displayName })")
@@ -801,8 +856,10 @@ private extension ViewController {
             checkedItems.insert(.peerDiscovered)
             appendLog(kind: "peer.found.metadata", detail: "\(peer.displayName): \(discoveryInfo ?? [:])", peers: [peer])
         case .lostPeer(let peer):
+            print("PeerConnectivityDemo lost peer: \(peer.displayName)")
             appendLog(kind: "peer.lost", detail: peer.displayName, peers: [peer])
         case .nearbyPeersChanged(let peers):
+            print("PeerConnectivityDemo nearby peers: \(peers.map { $0.displayName })")
             if selectedConnectionBehavior == .automatic {
                 discoveredPeers = peers
             }
@@ -813,6 +870,7 @@ private extension ViewController {
         case .receivedEvent(let peer, let eventInfo):
             appendLog(kind: "legacy.event.received", detail: "Keys: \(eventInfo.keys.sorted().joined(separator: ", "))", peers: [peer], direction: .inbound)
         case .receivedMessage(let peer, let messageType, let data):
+            print("PeerConnectivityDemo received message: \(messageType) from \(peer.displayName)")
             appendLog(kind: "message.envelope.received", detail: "\(messageType), \(data.count) bytes", peers: [peer], direction: .inbound)
         case .receivedStream(let peer, _, let name):
             appendLog(kind: "stream.received", detail: name, peers: [peer], direction: .inbound)
