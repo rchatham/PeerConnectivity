@@ -36,12 +36,13 @@ final class NetworkPeerConnectionRegistryTests : XCTestCase {
         let outbound = MockNetworkConnection()
         let inbound = MockNetworkConnection()
 
-        registry.register(outbound, for: remote, direction: .outbound)
-        registry.register(inbound, for: remote, direction: .inbound)
+        XCTAssertNil(registry.register(outbound, for: remote, direction: .outbound))
+        let loser = registry.register(inbound, for: remote, direction: .inbound)
 
         XCTAssertTrue(registry.connection(for: remote) === outbound)
-        XCTAssertEqual(outbound.cancelCallCount, 0)
-        XCTAssertEqual(inbound.cancelCallCount, 1)
+        XCTAssertTrue(loser === inbound, "The new connection lost, so it is returned")
+        XCTAssertEqual(outbound.cancelCallCount + inbound.cancelCallCount, 0,
+            "The caller decides when the loser closes")
     }
 
     internal func testDuplicateKeepsInboundWhenLocalIdentifierSortsLast() {
@@ -50,12 +51,13 @@ final class NetworkPeerConnectionRegistryTests : XCTestCase {
         let outbound = MockNetworkConnection()
         let inbound = MockNetworkConnection()
 
-        registry.register(outbound, for: remote, direction: .outbound)
-        registry.register(inbound, for: remote, direction: .inbound)
+        XCTAssertNil(registry.register(outbound, for: remote, direction: .outbound))
+        let loser = registry.register(inbound, for: remote, direction: .inbound)
 
         XCTAssertTrue(registry.connection(for: remote) === inbound)
-        XCTAssertEqual(outbound.cancelCallCount, 1)
-        XCTAssertEqual(inbound.cancelCallCount, 0)
+        XCTAssertTrue(loser === outbound, "The replaced connection is returned")
+        XCTAssertEqual(outbound.cancelCallCount + inbound.cancelCallCount, 0,
+            "The caller decides when the loser closes")
     }
 
     internal func testCancelAllCancelsAndClearsConnections() {
