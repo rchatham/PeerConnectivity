@@ -169,6 +169,68 @@ class PeerSecurityConfigurationTests: XCTestCase {
         manager.stop()
     }
 
+    // MARK: - Certificate Mode Fails Closed
+
+    func testCertificateModeRejectsAcceptAllAndReportsPolicyRequired() throws {
+        let manager = try makeCertificateModeManager(policy: .acceptAll)
+        let reported = expectPolicyRequiredError(from: manager)
+
+        XCTAssertEqual(evaluateCertificatePolicy(manager: manager, certificate: ["certificate"]), false)
+        wait(for: [reported], timeout: 1)
+        manager.stop()
+    }
+
+    func testCertificateModeRejectsRequireCertificateEvenWithChain() throws {
+        let manager = try makeCertificateModeManager(policy: .requireCertificate)
+        let reported = expectPolicyRequiredError(from: manager)
+
+        XCTAssertEqual(evaluateCertificatePolicy(manager: manager, certificate: ["certificate"]), false)
+        wait(for: [reported], timeout: 1)
+        manager.stop()
+    }
+
+    func testCertificateModeRejectsDefaultAndEncryptedConfigurations() throws {
+        for configuration in [PeerSecurityConfiguration.default, .encrypted] {
+            let manager = try makeCertificateModeManager(policy: configuration.certificatePolicy)
+            XCTAssertEqual(evaluateCertificatePolicy(manager: manager, certificate: ["certificate"]), false)
+            manager.stop()
+        }
+    }
+
+    func testCertificateModeAcceptsExplicitCustomDecisionWithoutError() throws {
+        let manager = try makeCertificateModeManager(policy: .custom { _, _, decide in decide(true) })
+        let noError = expectation(description: "no policy error")
+        noError.isInverted = true
+        manager.listenOn({ event in
+            if case .error = event { noError.fulfill() }
+        }, withKey: "no-error")
+
+        XCTAssertEqual(evaluateCertificatePolicy(manager: manager, certificate: ["certificate"]), true)
+        wait(for: [noError], timeout: 0.3)
+        manager.stop()
+    }
+
+    func testMultipeerBackendKeepsAcceptAllWhenNetworkSecurityIsCertificate() throws {
+        // networkSecurity is ignored by MultipeerConnectivity, so historical behavior is kept.
+        let manager = PeerConnectionManager(serviceType: "sec-mc-cert",
+            securityConfiguration: .default,
+            backend: .multipeerConnectivity,
+            networkSecurity: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.alice)))
+
+        XCTAssertFalse(manager.requiresExplicitCertificateTrust)
+        XCTAssertEqual(evaluateCertificatePolicy(manager: manager, certificate: nil), true)
+        manager.stop()
+    }
+
+    func testPreSharedKeyNetworkModeDoesNotRequireExplicitCertificateTrust() {
+        let manager = PeerConnectionManager(serviceType: "sec-nw-psk",
+            backend: .networkFramework,
+            networkSecurity: .preSharedKey(Data("group key".utf8)))
+
+        XCTAssertFalse(manager.requiresExplicitCertificateTrust)
+        manager.stop()
+    }
+
     // MARK: - Invitation Policy Tests
 
     func testAcceptAllInvitationPolicyAcceptsInvitation() {
@@ -308,6 +370,33 @@ class PeerSecurityConfigurationTests: XCTestCase {
             serviceType: "sec-\(UUID().uuidString.prefix(8).lowercased())",
             securityConfiguration: configuration
         )
+    }
+
+    /// Builds a Network-framework certificate-mode manager with a specific certificate policy.
+    private func makeCertificateModeManager(policy: PeerCertificatePolicy) throws -> PeerConnectionManager {
+        let configuration = PeerSecurityConfiguration(
+            encryptionPreference: .required,
+            securityIdentity: nil,
+            certificatePolicy: policy
+        )
+        return PeerConnectionManager(
+            serviceType: "cert-\(UUID().uuidString.prefix(8).lowercased())",
+            securityConfiguration: configuration,
+            backend: .networkFramework,
+            networkSecurity: .certificate(identity: try PeerNetworkCertificateFixtures.identity(.alice))
+        )
+    }
+
+    /// Expects `.error(PeerConnectionError.certificatePolicyRequired)` from `manager`.
+    private func expectPolicyRequiredError(from manager: PeerConnectionManager) -> XCTestExpectation {
+        let reported = expectation(description: "certificatePolicyRequired emitted")
+        manager.listenOn({ event in
+            if case .error(let error) = event,
+               case PeerConnectionError.certificatePolicyRequired? = error as? PeerConnectionError {
+                reported.fulfill()
+            }
+        }, withKey: "policy-required")
+        return reported
     }
 
     /// Builds a manager with a specific invitation policy.

@@ -49,7 +49,8 @@ extension PeerConnectionManager {
      Security is the same setting the `.networkFramework` backend takes, applied to every link:
      `.unauthenticated` sends plaintext, `.preSharedKey(_:)` requires the same key on both peers,
      and `.certificate(identity:)` proves each peer holds its certificate's key and leaves trust
-     to `certificatePolicy`. Peers interoperate with managers that use only one of the links.
+     to `certificatePolicy`, which must be `.custom(_:)`: `.acceptAll` and `.requireCertificate`
+     fail closed with `PeerConnectionError.certificatePolicyRequired`. Peers interoperate with managers that use only one of the links.
 
      Bluetooth carries tens of kilobytes per second at room range. Data streams and resource
      transfer are not supported.
