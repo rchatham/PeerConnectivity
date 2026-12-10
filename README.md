@@ -89,6 +89,24 @@ The current Network backend supports reliable `Data` and `PeerMessage` exchange,
 
 With `.networkFramework`, stream sends throw an unsupported-operation error, resource sends return `nil` progress and report an unsupported-operation error, and the corresponding receive events are never emitted. Use `sendData` or `sendMessage` for bounded payloads, or retain the default MultipeerConnectivity backend when stream/resource behavior is required. See [the compatibility decision](NetworkBackendGuide.md#stream-and-resource-compatibility-decision) for rationale and exact behavior.
 
+## Android
+
+The [`android/`](android) Gradle project contains a Kotlin library (API 29+) whose peers join
+`.networkFramework` sessions with iPhones and Macs on the same Wi-Fi network. Use the same
+service type and security mode on both sides:
+
+```kotlin
+val manager = PeerConnectionManager(context, serviceType = "local",
+    security = PeerNetworkSecurity.PreSharedKey(key))
+manager.listenOn("app") { event ->
+    if (event is PeerConnectionEvent.ReceivedMessage && event.messageType == "demo.text") { /* … */ }
+}
+manager.start()
+```
+
+See [android/README.md](android/README.md) for setup and limits, and
+[docs/WireProtocol.md](docs/WireProtocol.md) for the shared wire format.
+
 ## Creating/Stopping/Starting
 
 ```swift

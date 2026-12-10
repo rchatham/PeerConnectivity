@@ -36,6 +36,9 @@ PeerConnectivity/
 ├── PeerConnectivity.xcodeproj/       # Xcode project
 ├── PeerConnectivity.xcworkspace/     # Xcode workspace
 ├── PeerConnectivity.podspec          # Legacy CocoaPods spec for core sources
+├── android/                          # Kotlin library: Network-backend wire port (Gradle)
+├── interop/vectors.json              # Golden wire values checked by Swift and Kotlin tests
+├── docs/WireProtocol.md              # Network backend wire protocol (shared with Android)
 └── Package.swift                     # Swift Package Manager manifest
 ```
 

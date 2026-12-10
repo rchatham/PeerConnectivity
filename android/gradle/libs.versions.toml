@@ -1,0 +1,18 @@
+[versions]
+agp = "9.5.3"
+kotlin = "2.5.0"
+bouncycastle = "1.87"
+orgJson = "20260814"
+junit = "4.13.2"
+
+[libraries]
+bctls = { module = "org.bouncycastle:bctls-jdk18on", version.ref = "bouncycastle" }
+bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
+org-json = { module = "org.json:json", version.ref = "orgJson" }
+junit = { module = "junit:junit", version.ref = "junit" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }

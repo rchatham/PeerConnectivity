@@ -1,0 +1,124 @@
+{
+  "comment": "Golden wire values shared by PeerConnectivityTests (Swift) and peerconnectivity-core (Kotlin). See docs/WireProtocol.md.",
+  "frames": [
+    {
+      "kind": 1,
+      "payloadHex": "68656c6c6f",
+      "encodedHex": "010000000568656c6c6f"
+    },
+    {
+      "kind": 2,
+      "payloadHex": "7b2270726f746f636f6c56657273696f6e223a322c226964656e74697479223a7b226964656e746966696572223a2236463143324134342d304237452d344338442d394131462d324233433444354536463730222c22646973706c61794e616d65223a22506978656c2039227d7d",
+      "encodedHex": "020000006e7b2270726f746f636f6c56657273696f6e223a322c226964656e74697479223a7b226964656e746966696572223a2236463143324134342d304237452d344338442d394131462d324233433444354536463730222c22646973706c61794e616d65223a22506978656c2039227d7d"
+    },
+    {
+      "kind": 3,
+      "payloadHex": "",
+      "encodedHex": "0300000000"
+    },
+    {
+      "kind": 4,
+      "payloadHex": "7b22636f6e74657874223a22614756736247383d222c2274696d656f7574223a33307d",
+      "encodedHex": "04000000237b22636f6e74657874223a22614756736247383d222c2274696d656f7574223a33307d"
+    },
+    {
+      "kind": 5,
+      "payloadHex": "",
+      "encodedHex": "0500000000"
+    }
+  ],
+  "invalidFrameHeadersHex": [
+    "0600000000",
+    "0100100001"
+  ],
+  "handshake": {
+    "json": "{\"protocolVersion\":2,\"identity\":{\"identifier\":\"6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F70\",\"displayName\":\"Pixel 9\"}}",
+    "identifier": "6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F70",
+    "displayName": "Pixel 9"
+  },
+  "rejectedHandshakes": [
+    "{\"protocolVersion\":1,\"identity\":{\"identifier\":\"A\",\"displayName\":\"B\"}}",
+    "{\"protocolVersion\":2}"
+  ],
+  "invitation": {
+    "json": "{\"context\":\"aGVsbG8=\",\"timeout\":30}",
+    "contextBase64": "aGVsbG8=",
+    "timeout": 30
+  },
+  "invitationWithoutContext": {
+    "json": "{\"timeout\":12.5}",
+    "timeout": 12.5
+  },
+  "messageEnvelope": {
+    "json": "{\"type\":\"Q2hhdE1lc3NhZ2U=\",\"payload\":\"eyJ0ZXh0IjoiaGkifQ==\"}",
+    "type": "ChatMessage",
+    "payloadJson": "{\"text\":\"hi\"}"
+  },
+  "bonjourTypes": [
+    {
+      "serviceType": "peer-chat",
+      "bonjourType": "_peer-chat._tcp"
+    },
+    {
+      "serviceType": "_peer-chat._tcp",
+      "bonjourType": "_peer-chat._tcp"
+    }
+  ],
+  "txtRecords": [
+    {
+      "txt": {
+        "pc-id": "6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F70",
+        "pc-name": "Pixel 9",
+        "pc-v": "2",
+        "room": "lobby",
+        "PC-evil": "x"
+      },
+      "valid": true,
+      "identifier": "6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F70",
+      "displayName": "Pixel 9",
+      "appInfo": {
+        "room": "lobby"
+      }
+    },
+    {
+      "txt": {
+        "pc-id": "A",
+        "pc-name": "B",
+        "pc-v": "1"
+      },
+      "valid": false
+    },
+    {
+      "txt": {
+        "pc-name": "B",
+        "pc-v": "2"
+      },
+      "valid": false
+    }
+  ],
+  "tieBreak": [
+    {
+      "local": "1111",
+      "remote": "2222",
+      "keep": "outbound"
+    },
+    {
+      "local": "2222",
+      "remote": "1111",
+      "keep": "inbound"
+    },
+    {
+      "local": "6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F70",
+      "remote": "6F1C2A44-0B7E-4C8D-9A1F-2B3C4D5E6F7A",
+      "keep": "outbound"
+    }
+  ],
+  "psk": {
+    "identity": "PeerConnectivity.NetworkFramework.PSK.v1",
+    "tlsVersion": "1.2",
+    "cipherSuites": [
+      "TLS_PSK_WITH_AES_128_GCM_SHA256",
+      "TLS_PSK_WITH_AES_256_GCM_SHA384"
+    ]
+  }
+}
