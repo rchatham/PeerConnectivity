@@ -52,8 +52,9 @@ client aborts with `decode_error` if it does.
 
 **Certificate**: mutual TLS 1.3. Any non-empty peer chain completes TLS (TLS still proves key
 possession); trust is decided after the identity handshake by the app's certificate policy,
-within the handshake timeout. Android requires that policy explicitly; Swift's
-`PeerSecurityConfiguration.default` uses `.acceptAll`, which encrypts but authenticates no one.
+within the handshake timeout. Both stacks fail closed: Android requires the policy as a
+constructor argument, and Swift's certificate mode rejects every peer (with
+`PeerConnectionError.certificatePolicyRequired`) unless the policy is `.custom(_:)`.
 
 **TCP keepalive**: idle 30 s, interval 10 s, 3 probes.
 
