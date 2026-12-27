@@ -103,10 +103,12 @@ internal final class NetworkPeerSessionTransport : PeerSessionTransport {
         coordinator.addPendingConnection(connection, direction: .inbound)
     }
 
-    internal func connect(to endpoint: NWEndpoint, invitation: PeerNetworkInvitation = PeerNetworkInvitation()) {
+    internal func connect(to endpoint: NWEndpoint,
+        invitation: PeerNetworkInvitation = PeerNetworkInvitation(),
+        invitedPeer: Peer? = nil) {
         let connection = NetworkPeerConnection(endpoint: endpoint, security: security)
         configureConnection(connection)
-        coordinator.addPendingConnection(connection, direction: .outbound, invitation: invitation)
+        coordinator.addPendingConnection(connection, direction: .outbound, invitation: invitation, invitedPeer: invitedPeer)
         connection.start()
     }
 
@@ -172,7 +174,8 @@ internal final class NetworkPeerBrowserTransport : PeerBrowserTransport {
     fileprivate let session : NetworkPeerSessionTransport
     fileprivate let browser : NetworkPeerBrowsing
     fileprivate let browserObserver : Observable<PeerBrowserEvent>
-    fileprivate let connectToEndpoint : (NWEndpoint, PeerNetworkInvitation) -> Void
+    /// Replaces the session's connection in tests.
+    fileprivate let connectToEndpoint : ((NWEndpoint, PeerNetworkInvitation) -> Void)?
     fileprivate let maxDiscoveredPeers : Int
     fileprivate let endpointsLock = NSLock()
     fileprivate var endpointsByIdentity : [PeerIdentity:NWEndpoint] = [:]
@@ -202,14 +205,21 @@ internal final class NetworkPeerBrowserTransport : PeerBrowserTransport {
         self.browser = browser
         self.browserObserver = browserObserver
         self.maxDiscoveredPeers = maxDiscoveredPeers
-        self.connectToEndpoint = connectToEndpoint ?? { endpoint, invitation in
-            session.connect(to: endpoint, invitation: invitation)
-        }
+        self.connectToEndpoint = connectToEndpoint
     }
 
     internal func invitePeer(_ peer: Peer, withContext context: Data? = nil, timeout: TimeInterval = 30) {
-        guard let endpoint = lockedEndpoints({ endpointsByIdentity[peer.identity] }) else { return }
-        connectToEndpoint(endpoint, PeerNetworkInvitation(context: context, timeout: timeout))
+        guard let endpoint = lockedEndpoints({ endpointsByIdentity[peer.identity] }) else {
+            // The peer was lost before the app invited it.
+            session.coordinator.reportFailedInvitation(to: peer)
+            return
+        }
+        let invitation = PeerNetworkInvitation(context: context, timeout: timeout)
+        guard let connectToEndpoint = connectToEndpoint else {
+            session.connect(to: endpoint, invitation: invitation, invitedPeer: peer)
+            return
+        }
+        connectToEndpoint(endpoint, invitation)
     }
 
     internal func startBrowsing() {

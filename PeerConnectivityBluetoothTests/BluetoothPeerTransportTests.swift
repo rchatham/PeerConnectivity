@@ -116,6 +116,54 @@ final class BluetoothPeerTransportTests : XCTestCase {
         wait(for: [found, connected], timeout: 3)
     }
 
+    // MARK: - Failed invitations
+
+    func testInvitingAPeerWhoseChannelNeverOpensReportsNotConnected() {
+        // Sighted, but not on the radio, so the simulated channel fails as an absent device would.
+        var browser : BluetoothPeerBrowserTransport?
+        let manager = makeManager("Alice", security: .unauthenticated, radio: SimulatedBluetoothRadio(),
+            connectionType: .custom, browserCreated: { browser = $0 })
+        let failed = expectNotConnected("Bob", on: manager)
+        manager.listenOn({ event in
+            if case .foundPeer(let peer) = event { manager.invitePeer(peer) }
+        }, withKey: "invite")
+        manager.startBrowsingOnly()
+        browser?.sighted(PeerNetworkDiscoveryInfo(identity: PeerIdentity(identifier: UUID().uuidString, displayName: "Bob")),
+            on: UUID())
+        wait(for: [failed], timeout: 5)
+    }
+
+    func testInvitationWithNoAnswerFromTheRadioTimesOut() {
+        let radio = SimulatedBluetoothRadio()
+        radio.ignoresChannelRequests = true
+        let alice = makeManager("Alice", security: .unauthenticated, radio: radio, connectionType: .custom)
+        let bob = makeManager("Bob", security: .unauthenticated, radio: radio, connectionType: .custom)
+        let failed = expectNotConnected("Bob", on: alice)
+        alice.listenOn({ event in
+            if case .foundPeer(let peer) = event { alice.invitePeer(peer, withContext: nil, timeout: 0.3) }
+        }, withKey: "invite")
+        alice.startBrowsingOnly()
+        bob.startAdvertisingOnly()
+        wait(for: [failed], timeout: 5)
+    }
+
+    func testDeclinedInvitationReportsNotConnectedToTheInviter() {
+        let radio = SimulatedBluetoothRadio()
+        let alice = makeManager("Alice", security: .unauthenticated, radio: radio, connectionType: .custom)
+        let bob = makeManager("Bob", security: .unauthenticated, radio: radio, connectionType: .custom)
+        let failed = expectNotConnected("Bob", on: alice)
+        bob.listenOn({ event in
+            if case .receivedInvitation(_, _, let answer) = event { answer(false) }
+        }, withKey: "answer")
+        alice.listenOn({ event in
+            if case .foundPeer(let peer) = event { alice.invitePeer(peer) }
+        }, withKey: "invite")
+        alice.startBrowsingOnly()
+        bob.startAdvertisingOnly()
+        wait(for: [failed], timeout: 5)
+        XCTAssertTrue(alice.connectedPeers.isEmpty)
+    }
+
     // MARK: - Lost-peer expiry
 
     func testPeerIsLostFiveSecondsAfterItsLastSighting() {
@@ -237,6 +285,17 @@ final class BluetoothPeerTransportTests : XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func expectNotConnected(_ name: String, on manager: PeerConnectionManager) -> XCTestExpectation {
+        let failed = expectation(description: "\(name) is reported not connected")
+        manager.listenOn({ event in
+            guard case .devicesChanged(let peer, _) = event else { return }
+            XCTAssertEqual(peer.displayName, name)
+            XCTAssertEqual(peer.status, .notConnected)
+            failed.fulfill()
+        }, withKey: "failure")
+        return failed
+    }
 
     private func makeManager(_ name: String,
         security: PeerConnectionNetworkSecurity,
@@ -373,6 +432,8 @@ final class SimulatedBluetoothRadio {
 
     /// Set before starting to make both roles report Bluetooth as unavailable.
     var unavailable : PeerBluetoothError?
+    /// Set to leave channel requests unanswered, as Core Bluetooth does for a device out of range.
+    var ignoresChannelRequests = false
     fileprivate let lock = NSLock()
     private let queue = DispatchQueue(label: "SimulatedBluetoothRadio")
     private var peripherals : [Peripheral] = []
@@ -449,6 +510,7 @@ final class SimulatedBluetoothRadio {
     }
 
     fileprivate func openChannel(from central: Central, to identifier: UUID) {
+        guard !ignoresChannelRequests else { return }
         lock.lock()
         let peripheral = peripherals.first { $0.identifier == identifier && $0.isStarted }
         lock.unlock()

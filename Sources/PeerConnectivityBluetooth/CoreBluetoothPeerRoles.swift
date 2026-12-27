@@ -328,9 +328,11 @@ extension CoreBluetoothPeerCentral : CBCentralManagerDelegate {
         peripherals.removeAll()
         lastSeen.removeAll()
         pendingReads.removeAll()
+        let abandonedRequests = channelRequests
         channelRequests.removeAll()
         openChannels.removeAll()
         ignoredUntil.removeAll()
+        abandonedRequests.forEach { handlers.channelFailed($0, nil) }
         if let error = PeerBluetoothError(state: central.state) {
             handlers.failed(.browsingFailed(underlying: error))
         }

@@ -9,7 +9,7 @@
 import Foundation
 
 package struct NetworkPeerConnectionPolicy : Equatable {
-    internal let handshakeTimeout : TimeInterval
+    package let handshakeTimeout : TimeInterval
     internal let maxPendingConnections : Int
     internal let maxConnectedPeers : Int
     /// Bounds the browser's endpoint table so hostile Bonjour traffic cannot grow it without limit.
@@ -66,6 +66,8 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
     fileprivate struct PendingConnection {
         internal let connection : Connection
         internal let direction : NetworkPeerConnectionDirection
+        /// The peer this side invited, reported `.notConnected` if the invitation fails.
+        internal let invitedPeer : PeerIdentity?
         internal var timeout : DispatchWorkItem
     }
 
@@ -122,31 +124,47 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
 
      - parameter invitation: Sent after the handshake on outbound connections. Its timeout,
        clamped to the policy, bounds how long the connection may stay pending.
+     - parameter invitedPeer: The peer an outbound connection invites. If the connection ends
+       before both peers admit each other (declined, timed out, lost), this peer is reported
+       `.notConnected`, so the app learns that its invitation failed.
      */
     package func addPendingConnection(_ connection: Connection,
         direction: NetworkPeerConnectionDirection,
-        invitation: PeerNetworkInvitation? = nil) {
-        queue.sync {
+        invitation: PeerNetworkInvitation? = nil,
+        invitedPeer: Peer? = nil) {
+        let event : PeerSessionEvent? = queue.sync {
             let identifier = ObjectIdentifier(connection)
             guard registry.connectedPeerIdentities.count < policy.maxConnectedPeers,
                 pendingConnections.count < policy.maxPendingConnections,
                 pendingConnections[identifier] == nil,
                 connectionIdentities[identifier] == nil else {
                 connection.cancel()
-                return
+                return failedInvitation(to: invitedPeer?.identity)
             }
             let outboundInvitation = direction == .outbound
                 ? clampedInvitation(invitation ?? PeerNetworkInvitation(timeout: policy.handshakeTimeout))
                 : nil
             pendingConnections[identifier] = PendingConnection(connection: connection,
                 direction: direction,
+                invitedPeer: direction == .outbound ? invitedPeer?.identity : nil,
                 timeout: scheduleExpiration(of: connection,
                     after: outboundInvitation?.timeout ?? policy.handshakeTimeout))
             sendHandshake(on: connection)
             if let outboundInvitation = outboundInvitation, pendingConnections[identifier] != nil {
                 sendInvitation(outboundInvitation, on: connection)
             }
+            // Sending the handshake or invitation rejects the connection if it cannot be encoded.
+            return pendingConnections[identifier] == nil ? failedInvitation(to: invitedPeer?.identity) : nil
         }
+        guard let event = event else { return }
+        sessionObserver.update(event)
+    }
+
+    /// Reports an invitation that failed before there was a connection to track, such as a
+    /// Bluetooth channel that never opened.
+    package func reportFailedInvitation(to peer: Peer) {
+        guard let event = queue.sync(execute: { failedInvitation(to: peer.identity) }) else { return }
+        sessionObserver.update(event)
     }
 
     package func receiveFrame(_ frame: PeerNetworkFrame, from connection: Connection) {
@@ -161,8 +179,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
             case .invitation:
                 return receiveInvitation(frame.payload, from: connection)
             case .declined:
-                rejectProtocolPeer(connection)
-                return nil
+                return rejectProtocolPeer(connection)
             }
         }
         guard let event = event else { return }
@@ -197,6 +214,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
             if let pending = pendingConnections.removeValue(forKey: identifier) {
                 pending.timeout.cancel()
                 connectionToCancel = pending.connection
+                return failedInvitation(to: pending.invitedPeer)
             }
             guard let identity = connectionIdentities.removeValue(forKey: identifier) else { return nil }
             guard registry.connection(for: identity) === connection else { return nil }
@@ -231,15 +249,13 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
     fileprivate func receiveHandshake(_ data: Data, from connection: Connection) -> PeerSessionEvent? {
         guard let handshake = try? JSONDecoder().decode(PeerNetworkHandshake.self, from: data),
             handshake.protocolVersion == PeerNetworkHandshake.currentProtocolVersion else {
-            rejectHandshake(from: connection)
-            return nil
+            return rejectHandshake(from: connection)
         }
 
         guard PeerIdentity.isValidIdentifier(handshake.identity.identifier),
             Peer.isValidDisplayName(handshake.identity.displayName),
             handshake.identity != localPeer.identity else {
-            rejectHandshake(from: connection)
-            return nil
+            return rejectHandshake(from: connection)
         }
 
         let identifier = ObjectIdentifier(connection)
@@ -257,8 +273,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
         }
         guard pendingAdmissions[identifier] == nil else {
             // A second handshake while admission is pending is a protocol violation.
-            rejectHandshake(from: connection)
-            return nil
+            return rejectHandshake(from: connection)
         }
         guard let pending = pendingConnections[identifier] else {
             connection.cancel()
@@ -286,8 +301,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
             let invitation = try? JSONDecoder().decode(PeerNetworkInvitation.self, from: data),
             invitation.isValid else {
             // Invitations before the handshake, on outbound connections, repeated, or malformed.
-            rejectProtocolPeer(connection)
-            return nil
+            return rejectProtocolPeer(connection)
         }
         admission.hasReceivedInvitation = true
         pendingAdmissions[identifier] = admission
@@ -318,8 +332,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
         let identifier = ObjectIdentifier(connection)
         guard var admission = pendingAdmissions[identifier], !admission.isCertificateAccepted else { return nil }
         guard accept else {
-            decline(connection)
-            return nil
+            return decline(connection)
         }
         admission.isCertificateAccepted = true
         pendingAdmissions[identifier] = admission
@@ -332,8 +345,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
             admission.hasReceivedInvitation,
             !admission.isInvitationAccepted else { return nil }
         guard accept else {
-            decline(connection)
-            return nil
+            return decline(connection)
         }
         admission.isInvitationAccepted = true
         pendingAdmissions[identifier] = admission
@@ -356,8 +368,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
         let identifier = ObjectIdentifier(connection)
         guard var admission = pendingAdmissions[identifier], !admission.isRemotelyAdmitted else {
             // Unsolicited or repeated admission is a protocol violation.
-            rejectProtocolPeer(connection)
-            return nil
+            return rejectProtocolPeer(connection)
         }
         admission.isRemotelyAdmitted = true
         pendingAdmissions[identifier] = admission
@@ -379,7 +390,7 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
         pending.timeout.cancel()
         guard registry.connectedPeerIdentities.count < policy.maxConnectedPeers || registry.connection(for: identity) != nil else {
             connection.cancel()
-            return nil
+            return failedInvitation(to: pending.invitedPeer)
         }
         let wasConnected = registry.connection(for: identity) != nil
         let loser = registry.register(connection, for: identity, direction: pending.direction)
@@ -417,29 +428,44 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
         queue.asyncAfter(deadline: .now() + policy.handshakeTimeout, execute: closing)
     }
 
-    fileprivate func rejectHandshake(from connection: Connection) {
+    /// The event for an invitation that ended without a connection. Nil for inbound connections,
+    /// and when the peer is connected anyway (each side invited the other, and one of the two
+    /// connections won). Call it on the coordinator queue.
+    fileprivate func failedInvitation(to identity: PeerIdentity?) -> PeerSessionEvent? {
+        guard let identity = identity,
+            !registry.connectedPeerIdentities.contains(where: { $0.identifier == identity.identifier }) else { return nil }
+        return .devicesChanged(peer: Peer(identity: identity, status: .notConnected),
+            connectedPeers: connectedPeerSnapshot())
+    }
+
+    /// Ends a pending connection. Returns the event to report if it carried an invitation.
+    @discardableResult
+    fileprivate func rejectHandshake(from connection: Connection) -> PeerSessionEvent? {
         let identifier = ObjectIdentifier(connection)
         pendingAdmissions.removeValue(forKey: identifier)
-        guard let pending = pendingConnections.removeValue(forKey: identifier) else { return }
+        guard let pending = pendingConnections.removeValue(forKey: identifier) else { return nil }
         pending.timeout.cancel()
         pending.connection.cancel()
+        return failedInvitation(to: pending.invitedPeer)
     }
 
     /// Cancels a peer that broke the admission protocol, whether pending or registered.
-    fileprivate func rejectProtocolPeer(_ connection: Connection) {
-        rejectHandshake(from: connection)
+    fileprivate func rejectProtocolPeer(_ connection: Connection) -> PeerSessionEvent? {
+        let event = rejectHandshake(from: connection)
         connection.cancel()
+        return event
     }
 
     /// Tells the remote peer it was declined, then closes once the frame is processed.
-    fileprivate func decline(_ connection: Connection) {
+    fileprivate func decline(_ connection: Connection) -> PeerSessionEvent? {
         let identifier = ObjectIdentifier(connection)
         pendingAdmissions.removeValue(forKey: identifier)
-        guard let pending = pendingConnections.removeValue(forKey: identifier) else { return }
+        guard let pending = pendingConnections.removeValue(forKey: identifier) else { return nil }
         pending.timeout.cancel()
         pending.connection.sendFrame(PeerNetworkFrame(kind: .declined, payload: Data())) { _ in
             pending.connection.cancel()
         }
+        return failedInvitation(to: pending.invitedPeer)
     }
 
     fileprivate func scheduleExpiration(of connection: Connection, after interval: TimeInterval) -> DispatchWorkItem {
@@ -458,11 +484,8 @@ package final class NetworkPeerCoordinator<Connection: NetworkPeerFrameSending> 
     }
 
     fileprivate func expirePendingConnection(_ connection: Connection) {
-        let identifier = ObjectIdentifier(connection)
-        pendingAdmissions.removeValue(forKey: identifier)
-        guard let pending = pendingConnections.removeValue(forKey: identifier) else { return }
-        pending.timeout.cancel()
-        pending.connection.cancel()
+        guard let event = rejectHandshake(from: connection) else { return }
+        sessionObserver.update(event)
     }
 
     fileprivate func removeConnectionIdentity(for identity: PeerIdentity) {

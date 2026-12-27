@@ -102,13 +102,14 @@ internal final class BluetoothPeerSessionTransport : PeerSessionTransport {
     /// Hands an open channel to the coordinator. Outbound channels carry the invitation.
     internal func addChannel(_ streams: BluetoothChannelStreams,
         direction: NetworkPeerConnectionDirection,
-        invitation: PeerNetworkInvitation? = nil) {
+        invitation: PeerNetworkInvitation? = nil,
+        invitedPeer: Peer? = nil) {
         let connection = BluetoothPeerConnection(inputStream: streams.inputStream,
             outputStream: streams.outputStream,
             direction: direction,
             security: security,
             owner: streams.owner)
-        coordinator.addPendingConnection(connection, direction: direction, invitation: invitation)
+        coordinator.addPendingConnection(connection, direction: direction, invitation: invitation, invitedPeer: invitedPeer)
         connection.start(onFrame: { [weak coordinator, weak connection] frame in
             guard let connection = connection else { return }
             coordinator?.receiveFrame(frame, from: connection)
@@ -129,6 +130,13 @@ internal final class BluetoothPeerBrowserTransport : PeerBrowserTransport {
         var lastSeen : Date
     }
 
+    /// An invitation waiting for its channel to open.
+    fileprivate struct PendingInvitation {
+        let token = UUID()
+        let peer : Peer
+        let invitation : PeerNetworkInvitation
+    }
+
     fileprivate let session : BluetoothPeerSessionTransport
     fileprivate let browserObserver : Observable<PeerBrowserEvent>
     fileprivate let lostPeerTimeout : TimeInterval
@@ -136,7 +144,7 @@ internal final class BluetoothPeerBrowserTransport : PeerBrowserTransport {
     fileprivate let now : () -> Date
     fileprivate let lock = NSLock()
     fileprivate var sightings : [PeerIdentity:Sighting] = [:]
-    fileprivate var invitations : [UUID:PeerNetworkInvitation] = [:]
+    fileprivate var invitations : [UUID:PendingInvitation] = [:]
     fileprivate var scanner : BluetoothPeerScanning?
     fileprivate var expiryTimer : DispatchSourceTimer?
 
@@ -168,24 +176,39 @@ internal final class BluetoothPeerBrowserTransport : PeerBrowserTransport {
         startExpiryTimer()
     }
 
+    /// Also cancels invitations whose channel has not opened yet, reporting each as failed.
+    /// Channels that are already open keep going.
     internal func stopBrowsing() {
         scanner?.cancel()
         lock.lock()
         expiryTimer?.cancel()
         expiryTimer = nil
         sightings.removeAll()
+        let canceled = invitations.values.map { $0.peer }
         invitations.removeAll()
         lock.unlock()
+        canceled.forEach { session.coordinator.reportFailedInvitation(to: $0) }
     }
 
     internal func invitePeer(_ peer: Peer, withContext context: Data? = nil, timeout: TimeInterval = 30) {
+        let pending = PendingInvitation(peer: peer, invitation: PeerNetworkInvitation(context: context, timeout: timeout))
         lock.lock()
         let peripheral = sightings[peer.identity]?.peripheral
         if let peripheral = peripheral {
-            invitations[peripheral] = PeerNetworkInvitation(context: context, timeout: timeout)
+            invitations[peripheral] = pending
         }
         lock.unlock()
-        guard let target = peripheral else { return }
+        guard let target = peripheral else {
+            // The peer was lost before the app invited it.
+            session.coordinator.reportFailedInvitation(to: peer)
+            return
+        }
+        // Core Bluetooth never gives up on a connection by itself, so an invitation to a peer that
+        // walked away has to end here. Once the channel opens, the coordinator's timeout takes over.
+        let interval = timeout.isFinite && timeout > 0 ? timeout : NetworkPeerConnectionPolicy().handshakeTimeout
+        DispatchQueue.global().asyncAfter(deadline: .now() + interval) { [weak self] in
+            self?.expireInvitation(pending.token, to: target)
+        }
         scanner?.openChannel(to: target)
     }
 
@@ -223,15 +246,28 @@ internal final class BluetoothPeerBrowserTransport : PeerBrowserTransport {
         let invitation = invitations.removeValue(forKey: peripheral)
         lock.unlock()
         // Channels are only opened for invitations; anything else is released, which closes it.
-        guard let pendingInvitation = invitation else { return }
-        session.addChannel(streams, direction: .outbound, invitation: pendingInvitation)
+        guard let pending = invitation else { return }
+        session.addChannel(streams, direction: .outbound, invitation: pending.invitation, invitedPeer: pending.peer)
     }
 
     fileprivate func channelFailed(to peripheral: UUID, error: Error?) {
         lock.lock()
-        invitations.removeValue(forKey: peripheral)
+        let invitation = invitations.removeValue(forKey: peripheral)
         lock.unlock()
         NSLog("%@", "PeerConnectivity: Bluetooth channel failed: \(error.map { "\($0)" } ?? "peer unavailable")")
+        guard let pending = invitation else { return }
+        session.coordinator.reportFailedInvitation(to: pending.peer)
+    }
+
+    /// Ends an invitation whose channel did not open in time. A channel that opens later finds no
+    /// invitation and is released.
+    fileprivate func expireInvitation(_ token: UUID, to peripheral: UUID) {
+        lock.lock()
+        let isPending = invitations[peripheral]?.token == token
+        let invitation = isPending ? invitations.removeValue(forKey: peripheral) : nil
+        lock.unlock()
+        guard let pending = invitation else { return }
+        session.coordinator.reportFailedInvitation(to: pending.peer)
     }
 
     /// Checks at a quarter of the timeout (at most once a second), so a peer is reported lost
