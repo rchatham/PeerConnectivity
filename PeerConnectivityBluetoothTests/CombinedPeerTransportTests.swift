@@ -93,6 +93,51 @@ final class CombinedPeerTransportTests : XCTestCase {
         XCTAssertEqual(bobEvents.disconnections, 0, "the second link was admitted with the first answer")
     }
 
+    func testDeclinedInvitationIsReportedOnceForBothLinks() {
+        let wifi = SimulatedBluetoothRadio()
+        let bluetooth = SimulatedBluetoothRadio()
+        let alice = makeManager("Alice", links: [wifi, bluetooth], connectionType: .custom)
+        let bob = makeManager("Bob", links: [wifi, bluetooth], connectionType: .custom)
+        let aliceEvents = EventLog(alice)
+        bob.listenOn({ event in
+            if case .receivedInvitation(_, _, let handler) = event { handler(false) }
+        }, withKey: "answer")
+
+        // Invite only once both links see Bob, so both carry the invitation.
+        bob.startAdvertisingOnly()
+        alice.startBrowsingOnly()
+        waitUntil("found") { aliceEvents.found == 1 }
+        settle()
+        alice.foundPeers.forEach { alice.invitePeer($0) }
+        waitUntil("reported") { aliceEvents.disconnections == 1 }
+        settle()
+        XCTAssertEqual(wifi.openedChannelCount, 1)
+        XCTAssertEqual(bluetooth.openedChannelCount, 1)
+        XCTAssertEqual(aliceEvents.disconnections, 1, "one failure, however many links carried the invitation")
+        XCTAssertEqual(aliceEvents.connections, 0)
+    }
+
+    func testInvitationThatFailsOnOneLinkIsSilentWhenTheOtherConnects() {
+        // Bob is only reachable over the second radio's channel; the first never answers.
+        let wifi = SimulatedBluetoothRadio()
+        wifi.ignoresChannelRequests = true
+        let bluetooth = SimulatedBluetoothRadio()
+        let alice = makeManager("Alice", links: [wifi, bluetooth], connectionType: .custom)
+        let bob = makeManager("Bob", links: [wifi, bluetooth])
+        let aliceEvents = EventLog(alice)
+        bob.startAdvertisingOnly()
+        alice.startBrowsingOnly()
+        waitUntil("found") { aliceEvents.found == 1 }
+        settle()
+        alice.foundPeers.forEach { alice.invitePeer($0, withContext: nil, timeout: 1) }
+        waitUntil("connected") { aliceEvents.connections == 1 }
+        // Past the first link's timeout.
+        RunLoop.current.run(until: Date().addingTimeInterval(1.2))
+        settle()
+        XCTAssertEqual(aliceEvents.disconnections, 0)
+        XCTAssertEqual(alice.connectedPeers.map { $0.displayName }, ["Bob"])
+    }
+
     // MARK: - Merge rules with fake links
 
     func testConnectionChangesAreVisibleOnlyForTheFirstAndLastLink() {

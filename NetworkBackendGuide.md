@@ -302,7 +302,9 @@ The Network backend reports problems through `.error(_:)` with `PeerConnectionEr
 | `.invalidDiscoveryInfo` | `discoveryInfo` cannot be published; advertising did not start. |
 | `.peerNotConnected(_:)` | Returned in send-outcome completions for targeted peers without a connection. |
 
-Individual connection failures do not produce `.error`. They surface as `devicesChanged` with `.notConnected`, as under MultipeerConnectivity.
+Individual connection failures do not produce `.error`. They surface as `devicesChanged` with `.notConnected`, as under MultipeerConnectivity. That includes an invitation this side sent that was declined, timed out, or never reached the peer: the invited peer is reported `.notConnected` once, even if it was never connected. With `links: .all`, it is reported only when the invitation has failed on every link that carried it.
+
+Over Bluetooth, `closeSession()` and `stop()` cancel an invitation whose channel has not opened yet. Keep browsing until the invited peer connects or fails.
 
 ## Network path and device caveats
 

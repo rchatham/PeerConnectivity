@@ -740,6 +740,76 @@ final class NetworkPeerCoordinatorTests : XCTestCase {
         XCTAssertTrue(harness.sessionEvents.compactMap { devicesChangedPeer(from: $0) }.isEmpty)
     }
 
+    internal func testFailedInvitationReportsTheInvitedPeerNotConnectedOnce() async {
+        let invited = Peer(identity: identity("remote"), status: .notConnected)
+        let failures : [(String, (Harness, MockCoordinatorConnection) -> Void)] = [
+            ("declined before the handshake", { harness, connection in
+                harness.coordinator.receiveFrame(PeerNetworkFrame(kind: .declined, payload: Data()), from: connection)
+            }),
+            ("declined after the handshake", { harness, connection in
+                harness.coordinator.receiveFrame(self.handshakeFrame(invited.identity), from: connection)
+                harness.coordinator.receiveFrame(PeerNetworkFrame(kind: .declined, payload: Data()), from: connection)
+            }),
+            ("connection lost", { harness, connection in
+                harness.coordinator.removeConnection(connection)
+            }),
+            ("invalid handshake", { harness, connection in
+                harness.coordinator.receiveFrame(PeerNetworkFrame(kind: .handshake, payload: Data("bad".utf8)), from: connection)
+            }),
+        ]
+
+        for (name, fail) in failures {
+            let harness = await makeHarness()
+            let connection = MockCoordinatorConnection()
+            harness.coordinator.addPendingConnection(connection, direction: .outbound, invitedPeer: invited)
+            fail(harness, connection)
+            // The transport reports the closed connection too; that must not repeat the event.
+            harness.coordinator.removeConnection(connection)
+            await harness.sessionObserver.flush()
+
+            let peers = harness.sessionEvents.compactMap { devicesChangedPeer(from: $0) }
+            XCTAssertEqual(peers, [invited], name)
+            XCTAssertEqual(peers.map { $0.status }, [.notConnected], name)
+        }
+    }
+
+    internal func testUnansweredInvitationReportsTheInvitedPeerNotConnected() async {
+        let harness = await makeHarness()
+        let connection = MockCoordinatorConnection()
+        let invited = Peer(identity: identity("remote"), status: .notConnected)
+        let reported = expectSessionEvent(in: harness) { event in
+            return self.devicesChangedPeer(from: event)?.status == .notConnected
+        }
+
+        harness.coordinator.addPendingConnection(connection,
+            direction: .outbound,
+            invitation: PeerNetworkInvitation(timeout: 0.05),
+            invitedPeer: invited)
+        await fulfillment(of: [reported], timeout: 2)
+
+        XCTAssertEqual(connection.cancelCallCount, 1)
+    }
+
+    internal func testFailedInvitationIsSilentWhenThePeerIsConnectedAnyway() async {
+        let harness = await makeHarness()
+        let connected = MockCoordinatorConnection()
+        let extra = MockCoordinatorConnection()
+        let remoteIdentity = identity("remote")
+        harness.coordinator.addPendingConnection(connected, direction: .outbound)
+        connect(remoteIdentity, on: connected, in: harness)
+        await harness.sessionObserver.flush()
+        let eventCount = harness.sessionEvents.count
+
+        harness.coordinator.addPendingConnection(extra,
+            direction: .outbound,
+            invitedPeer: Peer(identity: remoteIdentity, status: .notConnected))
+        harness.coordinator.removeConnection(extra)
+        await harness.sessionObserver.flush()
+
+        XCTAssertEqual(harness.sessionEvents.count, eventCount)
+        XCTAssertEqual(harness.coordinator.connectedPeers.map { $0.identity }, [remoteIdentity])
+    }
+
     internal func testInvitationProtocolViolationsCancelConnection() async {
         let harness = await makeHarness()
         let early = MockCoordinatorConnection()

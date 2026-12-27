@@ -55,6 +55,9 @@ internal final class CombinedPeerSessionTransport : PeerSessionTransport {
     fileprivate let linkObservers : [Observable<PeerSessionEvent>]
     fileprivate let lock = NSLock()
     fileprivate var connectedLinks : [PeerIdentity:Set<Int>] = [:]
+    /// Links still trying to deliver this side's invitation, by peer identifier, until the peer
+    /// connects. When the last one fails, the invitation as a whole failed.
+    fileprivate var invitingLinks : [String:Set<Int>] = [:]
     fileprivate var invitationAnswers : [PeerIdentity:Answer] = [:]
     /// Accepted certificates only; a rejected one is always asked about again.
     fileprivate var certificateAnswers : [PeerIdentity:Answer] = [:]
@@ -101,6 +104,7 @@ internal final class CombinedPeerSessionTransport : PeerSessionTransport {
         lock.lock()
         let waiting = pendingInvitations.values.flatMap { $0.waiting } + pendingCertificates.values.flatMap { $0.waiting }
         connectedLinks.removeAll()
+        invitingLinks.removeAll()
         invitationAnswers.removeAll()
         certificateAnswers.removeAll()
         pendingInvitations.removeAll()
@@ -189,6 +193,24 @@ internal final class CombinedPeerSessionTransport : PeerSessionTransport {
         }
     }
 
+    /// Records that `links` are about to invite `peer`, before they can report a failure.
+    fileprivate func willInvite(_ peer: Peer, onLinks links: Set<Int>) {
+        lock.lock()
+        if connectedLinks[peer.identity] == nil {
+            invitingLinks[peer.identity.identifier, default: []].formUnion(links)
+        }
+        lock.unlock()
+    }
+
+    /// Reports an invitation to a peer that no link can see any more.
+    fileprivate func reportFailedInvitation(to peer: Peer) {
+        lock.lock()
+        let isConnected = connectedLinks[peer.identity] != nil
+        lock.unlock()
+        guard !isConnected else { return }
+        observer.update(.devicesChanged(peer: Peer(identity: peer.identity, status: .notConnected), connectedPeers: connectedPeers))
+    }
+
     // MARK: Merging link events
 
     fileprivate func handle(_ event: PeerSessionEvent, fromLink link: Int) {
@@ -208,17 +230,25 @@ internal final class CombinedPeerSessionTransport : PeerSessionTransport {
     }
 
     /// Records a link's connection change and reports whether the peer as a whole changed:
-    /// connected on its first link, disconnected when its last link drops.
+    /// connected on its first link, disconnected when its last link drops, or never connected
+    /// because its invitation failed on every link that carried it.
     fileprivate func linkChangeIsVisible(_ changedPeer: Peer, link: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        let identifier = changedPeer.identity.identifier
+        var isFailedInvitation = false
         var peerLinks = connectedLinks[changedPeer.identity] ?? []
         let wasConnected = !peerLinks.isEmpty
         switch changedPeer.status {
         case .connected:
             peerLinks.insert(link)
+            invitingLinks.removeValue(forKey: identifier)
         case .notConnected:
             peerLinks.remove(link)
+            if var inviting = invitingLinks[identifier], inviting.remove(link) != nil {
+                invitingLinks[identifier] = inviting.isEmpty ? nil : inviting
+                isFailedInvitation = inviting.isEmpty && !wasConnected
+            }
         case .connecting, .currentUser:
             return !wasConnected
         }
@@ -228,7 +258,7 @@ internal final class CombinedPeerSessionTransport : PeerSessionTransport {
             invitationAnswers.removeValue(forKey: changedPeer.identity)
             certificateAnswers.removeValue(forKey: changedPeer.identity)
         }
-        return wasConnected != !peerLinks.isEmpty
+        return isFailedInvitation || wasConnected != !peerLinks.isEmpty
     }
 
     /// One answer per peer: a second link for a connected peer is admitted without asking, and an
@@ -369,6 +399,12 @@ internal final class CombinedPeerBrowserTransport : PeerBrowserTransport {
             invitations[peer.identity] = (context, timeout)
         }
         lock.unlock()
+        guard !links.isEmpty else {
+            // The peer was lost before the app invited it.
+            session.reportFailedInvitation(to: peer)
+            return
+        }
+        session.willInvite(peer, onLinks: links)
         links.sorted().forEach { browsers[$0].invitePeer(peer, withContext: context, timeout: timeout) }
     }
 
@@ -402,6 +438,7 @@ internal final class CombinedPeerBrowserTransport : PeerBrowserTransport {
             // A peer this side invited gets every link that finds it, including one that comes
             // back (Wi-Fi turned on again), so it regains its faster path without app action.
             if let invitation = invitation, !session.isConnected(foundPeer, onLink: link) {
+                session.willInvite(foundPeer, onLinks: [link])
                 browsers[link].invitePeer(foundPeer, withContext: invitation.context, timeout: invitation.timeout)
             }
         case .lostPeer(let lostPeer):
